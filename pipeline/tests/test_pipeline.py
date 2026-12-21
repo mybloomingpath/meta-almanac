@@ -266,3 +266,13 @@ def test_dexscreener_metas_seed_the_archive_on_day_one(env):
     assert "dx-zoo-animals" in cor["metas"]
     # the auto-clustered hippo duplicate must not replace the curated meta
     assert not any(m["source"] == "auto" and "Hippo" in m["name"] and m["id"] != "m-other" for m in metas), [(m["id"], m["name"], m["tokens"]) for m in metas]
+
+
+def test_tokens_past_the_free_180_day_window_are_skipped(env):
+    collect = env["mods"][0]
+    db, http = env["db"], env["http"]
+    import common
+    t = common.now()
+    db.query("INSERT INTO tokens (address, chain, pair_address, pair_created_at, first_seen, name) VALUES ('OLD1', 'solana', 'POOL_OLD', ?, ?, 'Old')", [t - 400 * 86400, t])
+    collect.history(db, http)  # the fake provider raises on unknown pools, so a call would fail the test
+    assert db.query("SELECT hourly FROM series WHERE address = 'OLD1'")[0]["hourly"] == "[]"
