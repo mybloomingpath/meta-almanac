@@ -1,0 +1,17 @@
+name = "meta-almanac-api"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Your Cloudflare Pages site address, without a trailing slash.
+SITE_URL = "https://meta-almanac.pages.dev"
+ALLOWED_ORIGIN = "https://meta-almanac.pages.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "meta-almanac"
+database_id = "PASTE-YOUR-D1-DATABASE-ID-HERE"
+
+# Secrets (set with `npx wrangler secret put NAME`, never commit them):
+#   IP_SALT          - any long random string; visitor IPs are stored only as salted hashes
+#   TURNSTILE_SECRET - optional; enables bot protection on votes

@@ -1,0 +1,189 @@
+// Pure logic shared by the Worker handlers. No I/O here, so it is easy to test.
+
+export const HOURS = 72;
+
+const SOL_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const EVM_RE = /^0x[0-9a-fA-F]{40}$/;
+
+// Which chain a contract address belongs to. EVM addresses are assumed to be Base.
+export function detectChain(address) {
+  if (typeof address !== 'string') return null;
+  const a = address.trim();
+  if (EVM_RE.test(a)) return 'base';
+  if (SOL_RE.test(a)) return 'solana';
+  return null;
+}
+
+export function normalizeAddress(address, chain) {
+  const a = address.trim();
+  return chain === 'base' ? a.toLowerCase() : a;
+}
+
+// Lowercase words of 2+ letters/digits; splits camelCase and $TICKER forms.
+export function tokenize(text) {
+  if (!text) return [];
+  return String(text)
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 2 && !STOP.has(w));
+}
+const STOP = new Set(['the', 'of', 'on', 'and', 'to', 'in', 'is', 'it', 'by', 'for', 'coin', 'token', 'sol', 'solana', 'base', 'com', 'www', 'https', 'http', 'x', 'twitter', 'telegram', 't', 'me', 'io', 'fun', 'pump', 'meme', 'official', 'ca']);
+
+// Picks the meta whose keyword weights best match the token's words.
+// keywords: { metaId: { term: weight } }. Returns { metaId, score } or null.
+export function classifyByKeywords(words, keywords, threshold = 0.5) {
+  if (!keywords || !words.length) return null;
+  const bag = new Set(words);
+  let best = null;
+  for (const [metaId, terms] of Object.entries(keywords)) {
+    let score = 0;
+    for (const [term, w] of Object.entries(terms)) if (bag.has(term)) score += w;
+    if (!best || score > best.score) best = { metaId, score };
+  }
+  return best && best.score >= threshold ? best : null;
+}
+
+// Hourly volume array indexed by hours since the pool was created.
+// candles: [[ts, o, h, l, c, v], ...] in any order; createdAt in unix seconds.
+export function hourlySeries(candles, createdAt, nowSec) {
+  const ageH = Math.max(0, Math.floor((nowSec - createdAt) / 3600));
+  const n = Math.min(HOURS, ageH + 1);
+  const vol = new Array(n).fill(0);
+  const close = new Array(n).fill(null);
+  for (const c of candles || []) {
+    const h = Math.floor((Number(c[0]) - createdAt) / 3600);
+    if (h >= 0 && h < n) {
+      vol[h] += Number(c[5]) || 0;
+      close[h] = Number(c[4]);
+    }
+  }
+  return { vol, close, ageH };
+}
+
+const log1p10 = (x) => Math.log10(1 + Math.max(0, x));
+
+// Features for the stage model. Must match pipeline/features.py exactly.
+export const FEATURE_NAMES = ['age_h', 'log_vol_now', 'log_vol_max', 'ratio_now_max', 'hours_since_max', 'slope3', 'meta_age_d'];
+
+export function stageFeatures(vol, ageH, metaAgeDays) {
+  const n = vol.length;
+  if (!n) return null;
+  let max = 0, arg = 0;
+  vol.forEach((v, i) => { if (v > max) { max = v; arg = i; } });
+  const now = vol[n - 1];
+  const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
+  const last3 = vol.slice(Math.max(0, n - 3));
+  const prev3 = vol.slice(Math.max(0, n - 6), Math.max(0, n - 3));
+  return {
+    age_h: ageH,
+    log_vol_now: log1p10(now),
+    log_vol_max: log1p10(max),
+    ratio_now_max: max > 0 ? now / max : 0,
+    hours_since_max: n - 1 - arg,
+    slope3: log1p10(mean(last3)) - log1p10(mean(prev3)),
+    meta_age_d: metaAgeDays == null ? 0 : metaAgeDays,
+  };
+}
+
+// Probability that the token's volume peak is already behind it.
+// Uses the trained logistic model when present, otherwise a simple rule.
+export function postPeakProbability(f, model) {
+  if (model && Array.isArray(model.coef) && model.features) {
+    let z = model.intercept || 0;
+    model.features.forEach((name, i) => {
+      const x = (f[name] - model.mean[i]) / (model.scale[i] || 1);
+      z += x * model.coef[i];
+    });
+    return { p: 1 / (1 + Math.exp(-z)), source: 'model' };
+  }
+  const p = 0.1 + 0.6 * (1 - f.ratio_now_max) + 0.03 * Math.min(10, f.hours_since_max);
+  return { p: Math.max(0, Math.min(1, p)), source: 'rule' };
+}
+
+export function stageLabel(p, ageH) {
+  if (ageH < 2) return { key: 'too_early', label: 'Too early to tell' };
+  if (p < 0.35) return { key: 'early', label: 'Early' };
+  if (p < 0.65) return { key: 'peak', label: 'Peak zone' };
+  return { key: 'post_peak', label: 'Post-peak' };
+}
+
+// Where the token sits inside its meta's corridor right now (percentile-ish).
+export function corridorPosition(logVolNow, hour, corridor) {
+  if (!corridor || !corridor.p50 || hour >= corridor.p50.length) return null;
+  const p25 = corridor.p25[hour], p50 = corridor.p50[hour], p75 = corridor.p75[hour];
+  if (p50 == null) return null;
+  if (logVolNow >= p75) return 'above the top quarter';
+  if (logVolNow >= p50) return 'above the median';
+  if (logVolNow >= p25) return 'below the median';
+  return 'in the bottom quarter';
+}
+
+// Picks the most liquid pair on a supported chain from a DexScreener response.
+export function pickPair(pairs, chain) {
+  const list = (Array.isArray(pairs) ? pairs : []).filter((p) => p && p.chainId === chain);
+  list.sort((a, b) => ((b.liquidity && b.liquidity.usd) || 0) - ((a.liquidity && a.liquidity.usd) || 0));
+  return list[0] || null;
+}
+
+export function linksText(pair) {
+  const info = (pair && pair.info) || {};
+  const sites = (info.websites || []).map((w) => w.url || '').join(' ');
+  const socials = (info.socials || []).map((s) => s.handle || s.url || '').join(' ');
+  return (sites + ' ' + socials).trim();
+}
+
+// Builds the full check result the frontend renders.
+export function buildResult({ address, chain, pair, candles, nowSec, data, stored }) {
+  const metas = (data.metas && data.metas.metas) || [];
+  const byId = Object.fromEntries(metas.map((m) => [m.id, m]));
+  const createdAt = Math.floor((pair.pairCreatedAt || nowSec * 1000) / 1000);
+  const { vol, ageH } = hourlySeries(candles, createdAt, nowSec);
+
+  // Meta: the nightly embedding model's answer wins; otherwise keywords now.
+  let meta = null, metaConf = null, metaSource = null;
+  if (stored && stored.meta_id && byId[stored.meta_id]) {
+    meta = byId[stored.meta_id];
+    metaConf = stored.meta_conf;
+    metaSource = stored.pinned ? 'confirmed by visitors' : 'nightly model';
+  } else {
+    const words = tokenize([pair.baseToken && pair.baseToken.name, pair.baseToken && pair.baseToken.symbol, linksText(pair)].join(' '));
+    const hit = classifyByKeywords(words, data.keywords && data.keywords.metas, data.keywords && data.keywords.threshold);
+    if (hit && byId[hit.metaId]) {
+      meta = byId[hit.metaId];
+      metaConf = Math.min(0.9, 0.4 + hit.score / 5);
+      metaSource = 'keywords (refined nightly)';
+    }
+  }
+
+  const corridors = data.corridors || {};
+  const corridor = (meta && corridors.metas && corridors.metas[meta.id]) || corridors.global || null;
+  const f = stageFeatures(vol, ageH, meta ? meta.age_days : null);
+  const prob = f ? postPeakProbability(f, data.model) : { p: 0.5, source: 'rule' };
+  const stage = stageLabel(prob.p, ageH);
+  const position = f ? corridorPosition(f.log_vol_now, vol.length - 1, corridor) : null;
+
+  return {
+    address, chain,
+    pair: pair.pairAddress,
+    name: pair.baseToken && pair.baseToken.name,
+    symbol: pair.baseToken && pair.baseToken.symbol,
+    imageUrl: pair.info && pair.info.imageUrl,
+    url: pair.url,
+    ageH,
+    marketCap: pair.marketCap || pair.fdv || null,
+    liquidityUsd: (pair.liquidity && pair.liquidity.usd) || null,
+    vol24: (pair.volume && pair.volume.h24) || null,
+    series: vol.map(log1p10),
+    corridor: corridor ? { p25: corridor.p25, p50: corridor.p50, p75: corridor.p75, n: corridor.n || null, scope: meta && corridors.metas && corridors.metas[meta.id] ? 'meta' : 'all tokens' } : null,
+    meta: meta ? {
+      id: meta.id, name: meta.name, stage: meta.stage, ageDays: meta.age_days,
+      peakWindowDays: data.metas.peak_window || null,
+      tokenPeakWindowH: meta.token_peak_window || (data.metas.token_peak_window || null),
+      conf: metaConf, source: metaSource,
+    } : null,
+    stage: { ...stage, p: Math.round(prob.p * 100) / 100, source: prob.source },
+    position,
+    metaOptions: metas.map((m) => ({ id: m.id, name: m.name })),
+  };
+}
