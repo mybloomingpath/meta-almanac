@@ -1,0 +1,235 @@
+// Meta Almanac API — Cloudflare Worker (free plan).
+// Routes: GET /api/check, POST /api/vote, GET /api/trending, GET /api/ticker, GET /api/health
+import { detectChain, normalizeAddress, pickPair, buildResult, linksText, tokenize, classifyByKeywords, HOURS } from './lib.js';
+
+const DEX = 'https://api.dexscreener.com';
+const GT = 'https://api.geckoterminal.com/api/v2';
+const CHECK_CACHE_S = 120;
+const RATE_WINDOW_S = 600;
+const RATE_MAX = 30;
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === 'OPTIONS') return cors(new Response(null, { status: 204 }), env);
+    try {
+      let res;
+      if (url.pathname === '/api/check' && request.method === 'GET') res = await check(request, url, env, ctx);
+      else if (url.pathname === '/api/vote' && request.method === 'POST') res = await vote(request, env);
+      else if (url.pathname === '/api/trending' && request.method === 'GET') res = await trending(env);
+      else if (url.pathname === '/api/ticker' && request.method === 'GET') res = await ticker(url, env);
+      else if (url.pathname === '/api/health') res = json({ ok: true });
+      else res = json({ error: 'Not found' }, 404);
+      return cors(res, env);
+    } catch (err) {
+      console.error(err);
+      return cors(json({ error: 'Something went wrong. Try again in a minute.' }, 500), env);
+    }
+  },
+};
+
+// ---------- /api/check ----------
+async function check(request, url, env, ctx) {
+  const raw = (url.searchParams.get('address') || '').trim();
+  const chain = detectChain(raw);
+  if (!chain) return json({ error: 'That does not look like a Solana or Base contract address.' }, 400);
+  const address = normalizeAddress(raw, chain);
+  const now = nowSec();
+  const ipHash = await hashIp(request, env);
+
+  const recent = await env.DB.prepare('SELECT COUNT(*) AS n FROM checks WHERE ip_hash = ? AND ts > ?')
+    .bind(ipHash, now - RATE_WINDOW_S).first();
+  if (recent && recent.n >= RATE_MAX) return json({ error: 'Too many checks. Wait a few minutes.' }, 429);
+
+  const cacheKey = new Request(`https://cache.meta-almanac/check/${chain}/${address}`);
+  const cache = caches.default;
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    ctx.waitUntil(logCheck(env, address, chain, ipHash, now, null));
+    return new Response(cached.body, cached);
+  }
+
+  const dex = await getJson(`${DEX}/tokens/v1/${chain}/${address}`);
+  const pair = pickPair(dex, chain);
+  if (!pair) return json({ error: 'No trading pair found for this token on DexScreener yet.' }, 404);
+
+  // Always the token's FIRST 72 hours, so it lines up with the corridor.
+  const createdAt = pair.pairCreatedAt ? Math.floor(pair.pairCreatedAt / 1000) : null;
+  const before = createdAt && now - createdAt > HOURS * 3600 ? `&before_timestamp=${createdAt + (HOURS + 1) * 3600}` : '';
+  let candles = [];
+  let candlesNote = null;
+  try {
+    const gt = await getJson(`${GT}/networks/${chain}/pools/${pair.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`, { accept: 'application/json' });
+    candles = (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
+  } catch (e) {
+    console.log('geckoterminal failed', e.message);
+    candlesNote = `Volume history is temporarily unavailable (data provider: ${e.status || 'error'}). Try again in a minute.`;
+  }
+
+  const [data, stored] = await Promise.all([
+    loadData(env),
+    env.DB.prepare('SELECT meta_id, meta_conf, pinned FROM tokens WHERE address = ?').bind(address).first(),
+  ]);
+  const result = buildResult({ address, chain, pair, candles, nowSec: now, data, stored });
+  result.note = candlesNote;
+
+  ctx.waitUntil(logCheck(env, address, chain, ipHash, now, pair));
+  const res = json(result);
+  if (!candlesNote) {
+    const toCache = res.clone();
+    toCache.headers.set('Cache-Control', `public, max-age=${CHECK_CACHE_S}`);
+    ctx.waitUntil(cache.put(cacheKey, toCache));
+  }
+  return res;
+}
+
+async function logCheck(env, address, chain, ipHash, now, pair) {
+  const stmts = [env.DB.prepare('INSERT INTO checks (address, chain, ts, ip_hash) VALUES (?, ?, ?, ?)').bind(address, chain, now, ipHash)];
+  if (pair) {
+    stmts.push(env.DB.prepare(
+      `INSERT INTO tokens (address, chain, pair_address, name, symbol, links, pair_created_at, first_seen, source, liquidity_usd, market_cap, vol24)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'user', ?, ?, ?)
+       ON CONFLICT(address) DO UPDATE SET
+         pair_address = excluded.pair_address,
+         name = COALESCE(tokens.name, excluded.name),
+         symbol = COALESCE(tokens.symbol, excluded.symbol),
+         links = COALESCE(tokens.links, excluded.links),
+         pair_created_at = COALESCE(tokens.pair_created_at, excluded.pair_created_at),
+         liquidity_usd = excluded.liquidity_usd,
+         market_cap = excluded.market_cap,
+         vol24 = excluded.vol24`
+    ).bind(
+      address, chain, pair.pairAddress,
+      (pair.baseToken && pair.baseToken.name) || null,
+      (pair.baseToken && pair.baseToken.symbol) || null,
+      linksText(pair) || null,
+      pair.pairCreatedAt ? Math.floor(pair.pairCreatedAt / 1000) : null,
+      now,
+      (pair.liquidity && pair.liquidity.usd) || null,
+      pair.marketCap || pair.fdv || null,
+      (pair.volume && pair.volume.h24) || null,
+    ));
+  }
+  await env.DB.batch(stmts);
+}
+
+// ---------- /api/vote ----------
+async function vote(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return json({ error: 'Bad request' }, 400); }
+  const chain = detectChain(body.address || '');
+  if (!chain) return json({ error: 'Bad address' }, 400);
+  const address = normalizeAddress(body.address, chain);
+  const correct = body.correct ? 1 : 0;
+
+  if (env.TURNSTILE_SECRET) {
+    const ok = await verifyTurnstile(body.turnstileToken, request, env);
+    if (!ok) return json({ error: 'Verification failed. Reload the page and try again.' }, 403);
+  }
+
+  const data = await loadData(env);
+  const ids = new Set(((data.metas && data.metas.metas) || []).map((m) => m.id));
+  const shown = ids.has(body.shownMeta) ? body.shownMeta : null;
+  const alt = !correct && ids.has(body.altMeta) ? body.altMeta : null;
+
+  // Only tokens someone actually checked can be voted on.
+  const known = await env.DB.prepare('SELECT 1 AS x FROM tokens WHERE address = ?').bind(address).first();
+  if (!known) return json({ error: 'Check the token first.' }, 400);
+
+  const ipHash = await hashIp(request, env);
+  await env.DB.prepare(
+    'INSERT OR REPLACE INTO votes (address, ip_hash, shown_meta, correct, alt_meta, ts) VALUES (?, ?, ?, ?, ?, ?)'
+  ).bind(address, ipHash, shown, correct, alt, nowSec()).run();
+  return json({ ok: true });
+}
+
+// ---------- /api/trending ----------
+async function trending(env) {
+  const since = nowSec() - 6 * 3600;
+  const { results } = await env.DB.prepare(
+    `SELECT c.address, t.chain, t.name, t.symbol, t.meta_id, t.liquidity_usd, COUNT(DISTINCT c.ip_hash) AS checkers
+     FROM checks c JOIN tokens t ON t.address = c.address
+     WHERE c.ts > ? AND t.liquidity_usd >= 10000
+     GROUP BY c.address HAVING checkers >= 3
+     ORDER BY checkers DESC LIMIT 10`
+  ).bind(since).all();
+  return json({ since, tokens: results || [] }, 200, 60);
+}
+
+// ---------- /api/ticker ----------
+async function ticker(url, env) {
+  const q = (url.searchParams.get('q') || '').replace(/^\$/, '').trim().slice(0, 32);
+  if (!q) return json({ error: 'Type a name or ticker.' }, 400);
+  const [totals, metaRows, data] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN vol24 >= 1000 THEN 1 ELSE 0 END) AS alive
+                    FROM tokens WHERE symbol = ? COLLATE NOCASE`).bind(q).first(),
+    env.DB.prepare(`SELECT meta_id, COUNT(*) AS n FROM tokens WHERE symbol = ? COLLATE NOCASE AND meta_id IS NOT NULL
+                    GROUP BY meta_id ORDER BY n DESC LIMIT 3`).bind(q).all(),
+    loadData(env),
+  ]);
+  const metas = (data.metas && data.metas.metas) || [];
+  const byId = Object.fromEntries(metas.map((m) => [m.id, m]));
+  const hit = classifyByKeywords(tokenize(q), data.keywords && data.keywords.metas, data.keywords && data.keywords.threshold);
+  const suggested = hit && byId[hit.metaId] ? { id: hit.metaId, name: byId[hit.metaId].name, stage: byId[hit.metaId].stage } : null;
+  return json({
+    q,
+    total: (totals && totals.total) || 0,
+    alive: (totals && totals.alive) || 0,
+    metas: ((metaRows && metaRows.results) || []).filter((r) => byId[r.meta_id]).map((r) => ({ id: r.meta_id, name: byId[r.meta_id].name, stage: byId[r.meta_id].stage, n: r.n })),
+    suggested,
+  }, 200, 300);
+}
+
+// ---------- helpers ----------
+let dataMemo = null;
+async function loadData(env) {
+  if (dataMemo && Date.now() - dataMemo.at < 10 * 60 * 1000) return dataMemo.data;
+  const base = (env.SITE_URL || '').replace(/\/$/, '');
+  const names = ['metas', 'corridors', 'keywords', 'model'];
+  const parts = await Promise.all(names.map((n) => getJson(`${base}/data/${n}.json`, {}, 600).catch(() => null)));
+  const data = Object.fromEntries(names.map((n, i) => [n, parts[i]]));
+  dataMemo = { at: Date.now(), data };
+  return data;
+}
+
+async function getJson(url, headers = {}, cacheTtl = 0) {
+  const res = await fetch(url, { headers: { 'user-agent': 'meta-almanac/1.0', ...headers }, cf: cacheTtl ? { cacheTtl, cacheEverything: true } : undefined });
+  if (!res.ok) { const err = new Error(`${url} -> ${res.status}`); err.status = res.status; throw err; }
+  return res.json();
+}
+
+async function hashIp(request, env) {
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${env.IP_SALT || 'change-me'}:${ip}`));
+  return [...new Uint8Array(buf)].slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyTurnstile(token, request, env) {
+  if (!token) return false;
+  const form = new FormData();
+  form.append('secret', env.TURNSTILE_SECRET);
+  form.append('response', token);
+  const ip = request.headers.get('cf-connecting-ip');
+  if (ip) form.append('remoteip', ip);
+  const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
+  const out = await res.json();
+  return !!out.success;
+}
+
+function json(obj, status = 200, maxAge = 0) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': maxAge ? `public, max-age=${maxAge}` : 'no-store' },
+  });
+}
+
+function cors(res, env) {
+  const h = new Headers(res.headers);
+  h.set('access-control-allow-origin', env.ALLOWED_ORIGIN || '*');
+  h.set('access-control-allow-methods', 'GET, POST, OPTIONS');
+  h.set('access-control-allow-headers', 'content-type');
+  h.set('vary', 'origin');
+  return new Response(res.body, { status: res.status, headers: h });
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000);
