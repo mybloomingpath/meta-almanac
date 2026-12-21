@@ -1,1 +1,1 @@
-{"updated_at":null}
+{"updated_at":1797890599,"report":{"discover":90,"dxmetas":{"metas":18,"tokens":224},"refresh":42,"describe":120,"history":87,"classify":{"tokens":70,"metas":19,"new_metas":1,"merged":0,"vote_changes":0,"updated_tokens":7},"build":{"metas":19,"series":50},"train":{"trained":false,"tokens":50},"provider_calls":{"api.geckoterminal.com":260,"api.dexscreener.com":21}}}
