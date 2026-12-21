@@ -119,3 +119,95 @@ test('vote, trending and ticker', async () => {
   assert.equal(k.total, 1);
   assert.equal(k.alive, 1);
 });
+
+test('tokens 3-175 days old: first 72 hours are requested and stage says so', async () => {
+  mockFetch();
+  const old = globalThis.fetch;
+  const created = NOW - 100 * 24 * 3600;
+  let gtUrl = '';
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('dexscreener')) return ok([{ chainId: 'solana', pairAddress: 'P', baseToken: { name: 'Old', symbol: 'OLD' }, liquidity: { usd: 1e6 }, pairCreatedAt: created * 1000 }]);
+    if (u.includes('geckoterminal')) { gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [[created + 5 * 3600, 1, 1, 1, 1, 900], [created + 2 * 3600, 1, 1, 1, 1, 100]] } } }); }
+    return old(url);
+  };
+  const r = await (await worker.fetch(req(`/api/check?address=${SOL}`), env(), ctx)).json();
+  assert.ok(gtUrl.includes(`before_timestamp=${created + 73 * 3600}`), gtUrl);
+  assert.equal(r.stage.key, 'mature');
+  assert.equal(r.window, 'launch');
+  assert.equal(r.series.length, 72);
+  assert.ok(r.series[5] > 2.9 && r.series[2] > 1.9);
+});
+
+test('tokens older than the free 180-day window: last 72 hours, no corridor', async () => {
+  mockFetch();
+  const old = globalThis.fetch;
+  const created = NOW - 760 * 24 * 3600;
+  let gtUrl = '';
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('dexscreener')) return ok([{ chainId: 'solana', pairAddress: 'MAIN', baseToken: { name: 'Old', symbol: 'OLD' }, liquidity: { usd: 1e5 }, pairCreatedAt: created * 1000 }]);
+    if (u.includes('geckoterminal')) { gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [[NOW - 3600, 1, 1, 1, 1, 500], [NOW - 70 * 3600, 1, 1, 1, 1, 50], [NOW - 90 * 3600, 1, 1, 1, 1, 9]] } } }); }
+    return old(url);
+  };
+  const r = await (await worker.fetch(req(`/api/check?address=${SOL}`), env(), ctx)).json();
+  assert.ok(!gtUrl.includes('before_timestamp'), gtUrl);
+  assert.equal(r.window, 'recent');
+  assert.equal(r.corridor, null);
+  assert.equal(r.series.length, 72);
+  assert.ok(r.series[70] > 2.6 && r.series[1] > 1.6);
+  assert.equal(r.series.filter((v) => v > 0).length, 2);
+});
+
+test('provider failure gives a clear note with the status', async () => {
+  mockFetch();
+  const old = globalThis.fetch;
+  globalThis.fetch = async (url) => (String(url).includes('geckoterminal') ? new Response('slow down', { status: 429 }) : old(url));
+  const r = await (await worker.fetch(req(`/api/check?address=${SOL}`), env(), ctx)).json();
+  assert.match(r.note, /429/);
+  assert.equal(r.stage.key, 'too_early');
+});
+
+test('age and launch chart come from the earliest pool, prices from the most liquid', async () => {
+  mockFetch();
+  const old = globalThis.fetch;
+  const first = NOW - 150 * 24 * 3600, later = NOW - 90 * 24 * 3600;
+  let gtUrl = '';
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('dexscreener')) return ok([
+      { chainId: 'solana', pairAddress: 'BIG', baseToken: { name: 'S', symbol: 'S' }, liquidity: { usd: 135000 }, marketCap: 1.1e6, pairCreatedAt: later * 1000 },
+      { chainId: 'solana', pairAddress: 'OG', dexId: 'raydium', baseToken: { name: 'S', symbol: 'S' }, liquidity: { usd: 50 }, pairCreatedAt: first * 1000 },
+    ]);
+    if (u.includes('geckoterminal')) { gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [] } } }); }
+    return old(url);
+  };
+  const r = await (await worker.fetch(req(`/api/check?address=${SOL}`), env(), ctx)).json();
+  assert.ok(gtUrl.includes('/pools/OG/'), gtUrl);
+  assert.equal(Math.round(r.ageH / 24), 150);
+  assert.equal(r.liquidityUsd, 135000);
+  assert.equal(r.launchPair, 'OG');
+});
+
+test('429 from the provider: browser sends candles, server computes the result', async () => {
+  mockFetch();
+  const old = globalThis.fetch;
+  globalThis.fetch = async (url) => (String(url).includes('geckoterminal') ? new Response('slow', { status: 429 }) : old(url));
+  const e = env();
+  const first = await (await worker.fetch(req(`/api/check?address=${SOL}`), e, ctx)).json();
+  assert.ok(first.candlesUrl.startsWith('https://api.geckoterminal.com/'), first.candlesUrl);
+  const candles = [];
+  for (let h = 0; h <= 13; h++) candles.push([CREATED + h * 3600, 1, 1, 1, 1, h <= 6 ? 1000 * (h + 1) : 7000 / (h - 5)]);
+  candles.push(['bad', 1, 1, 1, 1, 5], [1, 2]);
+  const res = await worker.fetch(req('/api/check', { method: 'POST', body: JSON.stringify({ address: SOL, candles }) }), e, ctx);
+  const r = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(r.note, null);
+  assert.equal(r.candlesUrl, undefined);
+  assert.equal(r.stage.key, 'post_peak');
+  await new Promise((x) => setTimeout(x, 10));
+  assert.equal(e.DB.raw.prepare('SELECT COUNT(*) n FROM checks').get().n, 1); // POST is not counted twice
+});
