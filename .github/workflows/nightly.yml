@@ -53,4 +53,5 @@ jobs:
           git diff --cached --quiet || git commit -m "Nightly data $(date -u +%F)"
                     git pull --rebase
           git push
+          git pull --rebase 
           git push
