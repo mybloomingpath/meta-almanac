@@ -73,7 +73,10 @@ jobs:
           if [ -z "$URL" ]; then echo "No deployment URL reported; leaving config.js as is."; exit 0; fi
           echo "API address: $URL"
           sed -i "s#API_BASE: '[^']*'#API_BASE: '${URL}'#" web/config.js
+          if git diff --quiet -- web/config.js; then echo "config.js already has this address."; exit 0; fi
           git config user.name "meta-almanac-bot"
           git config user.email "bot@users.noreply.github.com"
           git add web/config.js
-          git commit -m "Set API address" && git pull --rebase && git pull --rebase && git push
+          git commit -m "Set API address"
+          git pull --rebase --autostash
+          git push
