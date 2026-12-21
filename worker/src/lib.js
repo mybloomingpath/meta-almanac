@@ -1,6 +1,7 @@
 // Pure logic shared by the Worker handlers. No I/O here, so it is easy to test.
 
 export const HOURS = 72;
+export const DAYS = 30;
 
 const SOL_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const EVM_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -71,6 +72,19 @@ export function recentSeries(candles, nowSec) {
     if (i >= 0 && i < HOURS) vol[i] += Number(c[5]) || 0;
   }
   return vol;
+}
+
+// Daily USD volume for the first 30 days, indexed by UTC days since the pool's first day.
+export function dailySeries(candles, createdAt, nowSec) {
+  const day0 = createdAt - (createdAt % 86400);
+  const ageD = Math.max(0, Math.floor((nowSec - day0) / 86400));
+  const n = Math.min(DAYS, ageD + 1);
+  const vol = new Array(n).fill(0);
+  for (const c of candles || []) {
+    const d = Math.floor((Number(c[0]) - day0) / 86400);
+    if (d >= 0 && d < n) vol[d] += Number(c[5]) || 0;
+  }
+  return { vol, ageD };
 }
 
 const log1p10 = (x) => Math.log10(1 + Math.max(0, x));
@@ -153,7 +167,7 @@ export function linksText(pair) {
 }
 
 // Builds the full check result the frontend renders.
-export function buildResult({ address, chain, pair, launch, candles, nowSec, data, stored, window = 'live' }) {
+export function buildResult({ address, chain, pair, launch, candles, dailyCandles = null, nowSec, data, stored, window = 'live' }) {
   const metas = (data.metas && data.metas.metas) || [];
   const byId = Object.fromEntries(metas.map((m) => [m.id, m]));
   launch = launch || pair;
@@ -191,6 +205,28 @@ export function buildResult({ address, chain, pair, launch, candles, nowSec, dat
   }
   const position = f && hasData && ageH < HOURS ? corridorPosition(f.log_vol_now, vol.length - 1, corridor) : null;
 
+  // 30-day view for tokens past their first 3 days (and inside the free 180-day data window).
+  let daily = null;
+  if (dailyCandles && window === 'launch') {
+    const ds = dailySeries(dailyCandles, createdAt, nowSec);
+    const dcor = (meta && corridors.daily_metas && corridors.daily_metas[meta.id]) || corridors.daily_global || null;
+    const lastFull = Math.min(ds.vol.length - 1, Math.max(0, ds.ageD - 1)); // today is still running
+    const metasData = data.metas || {};
+    daily = {
+      series: ds.vol.map(log1p10),
+      ageD: ds.ageD,
+      lastFull,
+      hasData: ds.vol.some((v) => v > 0),
+      corridor: dcor ? {
+        p25: dcor.p25, p50: dcor.p50, p75: dcor.p75, n: dcor.n || null,
+        scope: meta && corridors.daily_metas && corridors.daily_metas[meta.id] ? 'meta' : 'all tokens',
+        basis: dcor.basis || null, preliminary: !!dcor.preliminary,
+      } : null,
+      peakWindowD: (meta && meta.token_peak_window_days) || metasData.token_peak_window_days || null,
+      position: ds.ageD < DAYS && ds.vol.some((v) => v > 0) ? corridorPosition(log1p10(ds.vol[lastFull]), lastFull, dcor) : null,
+    };
+  }
+
   return {
     address, chain,
     pair: pair.pairAddress,
@@ -220,6 +256,7 @@ export function buildResult({ address, chain, pair, launch, candles, nowSec, dat
     } : null,
     stage,
     position,
+    daily,
     metaOptions: metas.map((m) => ({ id: m.id, name: m.name })),
   };
 }

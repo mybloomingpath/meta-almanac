@@ -166,6 +166,8 @@ def test_full_pipeline_learns_metas_and_model(env):
     assert {"id", "name", "stage", "tokens", "daily", "token_peak_window"} <= set(m0)
     cor = json.loads((tmp / "web" / "corridors.json").read_text())
     assert cor["global"] and len(cor["global"]["p50"]) == 72
+    assert cor["daily_global"] and len(cor["daily_global"]["p50"]) == 30 and cor["daily_global"]["n"] >= 8
+    assert metas["token_peak_window_days"] is not None
 
     t = train.run(db)
     assert t["trained"] and t["deployed"], t

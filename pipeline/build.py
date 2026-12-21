@@ -18,6 +18,8 @@ import numpy as np
 from common import STATE_DIR, WEB_DATA, D1, log, now, read_json, write_json
 from features import HOURS, log1p10
 
+DAYS = 30  # daily view: first 30 days of a token
+
 MIN_CORRIDOR_TOKENS = 8
 COHORT_MIN = 30          # launch-cohort corridor once this many tokens were found young
 ALIVE_USD = 1000         # "still trading" = at least $1k volume in a day
@@ -95,30 +97,37 @@ def run(db: D1) -> dict:
     by_meta: dict[str, list[dict]] = defaultdict(list)
     all_hourly: list[list[float]] = []
     cohort_hourly: list[list[float]] = []
+    all_daily: list[list[float]] = []
+    cohort_daily: list[list[float]] = []
     for r in toks:
         r["hourly"] = (json.loads(r["hourly"]) if r["hourly"] else None) or None  # [] = provider had no data
         r["daily"] = (json.loads(r["daily"]) if r["daily"] else None) or None
         created = r["pair_created_at"] or r["first_seen"]
+        # found within 2 days of launch, before anyone knew whether it would survive
+        young_found = r["source"] == "discovery" and r["first_seen"] - created < 2 * 86400
         if r["hourly"]:
             all_hourly.append(r["hourly"])
-            # found within 2 days of launch, before anyone knew whether it would survive
-            if r["source"] == "discovery" and r["first_seen"] - created < 2 * 86400:
+            if young_found:
                 cohort_hourly.append(r["hourly"])
+        if r["daily"]:
+            all_daily.append(r["daily"])
+            if young_found:
+                cohort_daily.append(r["daily"])
         if r["meta_id"] in names:
             by_meta[r["meta_id"]].append(r)
 
-    def corridor(series_list: list[list[float]]) -> dict | None:
+    def corridor(series_list: list[list[float]], length: int = HOURS) -> dict | None:
         if len(series_list) < MIN_CORRIDOR_TOKENS:
             return None
         out = {"p25": [], "p50": [], "p75": [], "n": len(series_list)}
-        for h in range(HOURS):
+        for h in range(length):
             vals = [log1p10(s[h]) for s in series_list if len(s) > h]
             for q, k in ((25, "p25"), (50, "p50"), (75, "p75")):
                 out[k].append(_pct(vals, q) if len(vals) >= MIN_CORRIDOR_TOKENS else None)
         return out
 
-    def peak_window(series_list: list[list[float]]) -> list[int] | None:
-        peaks = [int(np.argmax(s[:HOURS])) for s in series_list if max(s[:HOURS]) > 0]
+    def peak_window(series_list: list[list[float]], length: int = HOURS) -> list[int] | None:
+        peaks = [int(np.argmax(s[:length])) for s in series_list if max(s[:length]) > 0]
         if len(peaks) < MIN_CORRIDOR_TOKENS:
             return None
         return [int(np.percentile(peaks, 25)), int(np.percentile(peaks, 75))]
@@ -129,7 +138,11 @@ def run(db: D1) -> dict:
     g = corridor(cohort_hourly if use_cohort else all_hourly)
     if g:
         g.update(basis="launch cohort" if use_cohort else "all tracked tokens", preliminary=not use_cohort)
-    corridors = {"hours": HOURS, "generated_at": t, "global": g, "metas": {}}
+    use_cohort_d = len(cohort_daily) >= COHORT_MIN
+    gd = corridor(cohort_daily if use_cohort_d else all_daily, DAYS)
+    if gd:
+        gd.update(basis="launch cohort" if use_cohort_d else "all tracked tokens", preliminary=not use_cohort_d)
+    corridors = {"hours": HOURS, "days": DAYS, "generated_at": t, "global": g, "metas": {}, "daily_global": gd, "daily_metas": {}}
 
     metas_out = []
     for mid, members in by_meta.items():
@@ -141,6 +154,11 @@ def run(db: D1) -> dict:
         if c:
             c.update(basis="this meta", preliminary=len(hourly) < COHORT_MIN)
             corridors["metas"][mid] = c
+        dailies = [m["daily"] for m in members if m["daily"]]
+        cd = corridor(dailies, DAYS)
+        if cd:
+            cd.update(basis="this meta", preliminary=len(dailies) < COHORT_MIN)
+            corridors["daily_metas"][mid] = cd
 
         rec_days = sorted(daily_rec.get(mid, {}).items())
         recorded = [v for _, v in rec_days]
@@ -206,6 +224,7 @@ def run(db: D1) -> dict:
             "conf_avg": round(float(np.mean([m["meta_conf"] or 0 for m in members])), 2),
             "confirmed_share": round(sum(1 for m in members if m["pinned"]) / len(members), 3),
             "token_peak_window": peak_window(hourly),
+            "token_peak_window_days": peak_window(dailies, DAYS),
             "daily": [round(v / top, 3) for v in chart],
             "daily_start": chart_start,
             "daily_kind": "since tracking began" if long_running else "since the first token",
@@ -222,6 +241,7 @@ def run(db: D1) -> dict:
         "generated_at": t,
         "peak_window": [int(np.percentile(young_done, 25)), int(np.percentile(young_done, 75))] if len(young_done) >= 3 else None,
         "token_peak_window": [int(np.percentile(peaks_h, 25)), int(np.percentile(peaks_h, 75))] if len(peaks_h) >= MIN_CORRIDOR_TOKENS else None,
+        "token_peak_window_days": peak_window(cohort_daily if use_cohort_d else all_daily, DAYS),
         "tracked_tokens": len(toks),
         "metas": metas_out,
     }
@@ -229,4 +249,4 @@ def run(db: D1) -> dict:
     write_json(WEB_DATA / "corridors.json", corridors)
     log.info("build: %s metas (%s long-running), %s tokens with history (%s launch cohort), %s meta corridors",
              len(metas_out), sum(m["long_running"] for m in metas_out), len(all_hourly), len(cohort_hourly), len(corridors["metas"]))
-    return {"metas": len(metas_out), "series": len(all_hourly), "cohort": len(cohort_hourly)}
+    return {"metas": len(metas_out), "series": len(all_hourly), "cohort": len(cohort_hourly), "daily_series": len(all_daily)}

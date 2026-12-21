@@ -158,12 +158,17 @@
         out.replaceChildren(renderResult(r));
         if (!r.candlesUrl) return;
         // The data provider limited our server; fetch the history from this browser instead.
-        try {
-          const gt = await fetch(r.candlesUrl, { headers: { accept: 'application/json' } });
-          if (!gt.ok) return;
+        const grab = async (url) => {
+          if (!url) return null;
+          const gt = await fetch(url, { headers: { accept: 'application/json' } });
+          if (!gt.ok) return null;
           const body = await gt.json();
-          const candles = (body && body.data && body.data.attributes && body.data.attributes.ohlcv_list) || [];
-          const r2 = await api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: r.address, candles }) });
+          return (body && body.data && body.data.attributes && body.data.attributes.ohlcv_list) || [];
+        };
+        try {
+          const [candles, dailyCandles] = await Promise.all([grab(r.candlesUrl), grab(r.dailyUrl).catch(() => null)]);
+          if (!candles) return;
+          const r2 = await api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: r.address, candles, dailyCandles }) });
           out.replaceChildren(renderResult(r2));
         } catch (e) { /* keep the first result and its note */ }
       })
@@ -196,8 +201,15 @@
       clocks.append(clock(`Meta clock · ${m.name}`, `day ${Math.floor(m.ageDays)}`, m.ageDays, max, win, 'day 0', `day ${max}`, win ? `typical peak: day ${win[0]}–${win[1]}` : 'peak window: not enough history yet'));
     }
     const tw = m && m.tokenPeakWindowH;
-    const midTok = r.ageH >= 72 ? 'past the 72 h launch window' : tw ? `typical peak: ${tw[0]}–${tw[1]} h` : 'peak window: not enough history yet';
-    clocks.append(clock('Token clock', hours(r.ageH), Math.min(r.ageH, 72), 72, tw, '0 h', '72 h', midTok));
+    const dd = r.daily;
+    if (dd && r.ageH >= 72) {
+      const wd = dd.peakWindowD;
+      const midD = dd.ageD >= 30 ? 'past the first 30 days' : wd ? `typical daily peak: day ${wd[0]}–${wd[1]}` : 'daily peak window: not enough history yet';
+      clocks.append(clock('Token clock', `day ${dd.ageD}`, Math.min(dd.ageD, 30), 30, wd, 'day 0', 'day 30', midD));
+    } else {
+      const midTok = r.ageH >= 72 ? 'past the 72 h launch window' : tw ? `typical peak: ${tw[0]}–${tw[1]} h` : 'peak window: not enough history yet';
+      clocks.append(clock('Token clock', hours(r.ageH), Math.min(r.ageH, 72), 72, tw, '0 h', '72 h', midTok));
+    }
     frag.append(clocks);
 
     const c = r.corridor;
@@ -230,6 +242,30 @@
         : 'Log scale of USD volume per hour since the pool opened.' + (r.ageH >= 72 ? ' This token is older than 72 hours, so the chart shows its first 72.' : '')
           + (c && c.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived, so it may look stronger than a typical launch.' : ''))));
 
+    if (dd) {
+      const dc = dd.corridor;
+      const dl = 30;
+      const dpad = (a) => Array.from({ length: dl }, (_, i) => (a && a[i] != null ? a[i] : null));
+      const now = Math.min(dd.lastFull, dl - 1);
+      frag.append(h('div', { class: 'card chart', style: 'margin-top:12px' },
+        h('div', { class: 'row', style: 'display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px' },
+          h('h2', {}, dc ? 'Daily volume vs. similar tokens, first 30 days' : 'Daily volume, first 30 days'),
+          h('span', { class: 'legend' },
+            h('span', {}, h('span', { style: 'color:var(--lime)' }, '━ '), 'this token'),
+            dc ? h('span', {}, h('span', { style: 'color:#8fa0b8' }, '┅ '), `median (${dc.scope === 'meta' ? 'this meta' : dc.basis || 'all tokens'}${dc.preliminary ? ', preliminary' : ''})`) : null,
+            dc ? h('span', {}, h('span', { style: 'color:#4a5a70' }, '■ '), 'middle 50%') : null)),
+        !dd.hasData ? h('p', { class: 'muted', style: 'margin:40px 0;text-align:center' }, 'No daily volume data loaded.') : lineChart({
+          len: dl, usd: true, label: 'Daily volume of this token over its first 30 days, compared with similar tokens',
+          band: dc ? { lo: dpad(dc.p25), hi: dpad(dc.p75) } : null,
+          lines: [...(dc ? [{ values: dpad(dc.p50), color: '#8fa0b8', dash: '6 5', width: 2 }] : []), { values: dpad(dd.series.slice(0, now + 1)), color: '#c6f432', width: 3 }],
+          marker: dd.ageD < dl ? { i: now, value: dd.series[now] } : null,
+        }),
+        h('div', { class: 'scale' }, h('span', {}, 'day 0'), h('span', { class: 'mid', style: 'color:var(--amber)' }, dd.ageD < dl ? `● day ${now}, the last full day` : 'first 30 days'), h('span', {}, 'day 29')),
+        h('p', { class: 'muted small', style: 'margin:8px 0 0' }, 'Log scale of USD volume per day (UTC days since the pool opened). Today is still running, so the line stops at yesterday.'
+          + (dc ? '' : ' The comparison appears once the archive holds enough tokens older than 37 days, about a month after launch of the site.')
+          + (dc && dc.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived.' : ''))));
+    }
+
     const why = [];
     if (stage.key === 'mature') why.push(recent
       ? 'This token is older than 6 months. The stage model is built for the first 72 hours of new tokens, so here you see only its recent trading.'
@@ -238,6 +274,11 @@
     else if (stage.key === 'too_early') why.push('The pool is under 2 hours old, so there is too little trading to compare.');
     else why.push(`Probability the volume peak is already behind it: ${prob(stage.p)} (${stage.source === 'model' ? 'trained model' : 'simple rule until the model has enough data'}).`);
     if (r.position) why.push(`Right now its hourly volume is ${r.position} of similar tokens at the same age.`);
+    if (dd && dd.hasData) {
+      const pk = dd.series.indexOf(Math.max(...dd.series));
+      why.push(`Its busiest day so far was day ${pk}` + (dd.peakWindowD ? `; similar tokens usually peak on day ${dd.peakWindowD[0]}–${dd.peakWindowD[1]}.` : '.'));
+      if (dd.position) why.push(`Yesterday its volume was ${dd.position} of similar tokens on the same day of their life.`);
+    }
     if (r.ageH >= 72 && !recent && r.series && r.series.some((v) => v > 0)) {
       const pk = r.series.indexOf(Math.max(...r.series));
       why.push(`Its launch volume peaked at hour ${pk}.`);

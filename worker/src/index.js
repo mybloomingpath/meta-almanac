@@ -1,6 +1,6 @@
 // Meta Almanac API — Cloudflare Worker (free plan).
 // Routes: GET /api/check, POST /api/vote, GET /api/trending, GET /api/ticker, GET /api/health
-import { detectChain, normalizeAddress, pickPair, pickLaunchPair, buildResult, linksText, tokenize, classifyByKeywords, HOURS } from './lib.js';
+import { detectChain, normalizeAddress, pickPair, pickLaunchPair, buildResult, linksText, tokenize, classifyByKeywords, HOURS, DAYS } from './lib.js';
 
 const DEX = 'https://api.dexscreener.com';
 const GT = 'https://api.geckoterminal.com/api/v2';
@@ -89,17 +89,31 @@ async function check(request, url, env, ctx) {
   const histPair = window === 'recent' ? pair : launch;
   const before = window === 'launch' ? `&before_timestamp=${createdAt + (HOURS + 1) * 3600}` : '';
   const candlesUrl = `${GT}/networks/${chain}/pools/${histPair.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`;
+  // Tokens past their first 3 days also get the first 30 days in daily candles.
+  const dailyUrl = window === 'launch'
+    ? `${GT}/networks/${chain}/pools/${launch.pairAddress}/ohlcv/day?aggregate=1&limit=${DAYS + 1}&currency=usd&before_timestamp=${createdAt - (createdAt % 86400) + (DAYS + 1) * 86400}`
+    : null;
+  const ohlcv = (gt) => (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
   let candles = [];
+  let dailyCandles = null;
   let candlesNote = null;
+  let dailyFailed = false;
   if (body) {
     candles = cleanCandles(body.candles);
+    dailyCandles = dailyUrl && body.dailyCandles ? cleanCandles(body.dailyCandles) : null;
   } else {
-    try {
-      const gt = await getJson(candlesUrl, { accept: 'application/json' });
-      candles = (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
-    } catch (e) {
-      console.log('geckoterminal failed', e.message);
-      candlesNote = `Volume history is temporarily unavailable (data provider: ${e.status || 'error'}). Try again in a minute.`;
+    const [h, d] = await Promise.allSettled([
+      getJson(candlesUrl, { accept: 'application/json' }),
+      dailyUrl ? getJson(dailyUrl, { accept: 'application/json' }) : Promise.resolve(null),
+    ]);
+    if (h.status === 'fulfilled') candles = ohlcv(h.value);
+    else {
+      console.log('geckoterminal hourly failed', h.reason && h.reason.message);
+      candlesNote = `Volume history is temporarily unavailable (data provider: ${(h.reason && h.reason.status) || 'error'}). Try again in a minute.`;
+    }
+    if (dailyUrl) {
+      if (d.status === 'fulfilled') dailyCandles = ohlcv(d.value);
+      else dailyFailed = true;
     }
   }
 
@@ -107,13 +121,15 @@ async function check(request, url, env, ctx) {
     loadData(env),
     env.DB.prepare('SELECT meta_id, meta_conf, pinned FROM tokens WHERE address = ?').bind(address).first(),
   ]);
-  const result = buildResult({ address, chain, pair, launch, candles, nowSec: now, data, stored, window });
+  const result = buildResult({ address, chain, pair, launch, candles, dailyCandles, nowSec: now, data, stored, window });
   result.note = candlesNote;
-  if (candlesNote) result.candlesUrl = candlesUrl; // the browser can fetch it with its own limit
+  // The browser can fetch what the provider refused us, with its own limit, and send it back.
+  if (candlesNote || dailyFailed) result.candlesUrl = candlesUrl;
+  if (dailyFailed || (candlesNote && dailyUrl)) result.dailyUrl = dailyUrl;
 
   if (!body) ctx.waitUntil(logCheck(env, address, chain, ipHash, now, pair));
   const res = json(result);
-  if (!candlesNote && !body) {
+  if (!candlesNote && !dailyFailed && !body) {
     const toCache = res.clone();
     toCache.headers.set('Cache-Control', `public, max-age=${CHECK_CACHE_S}`);
     ctx.waitUntil(cache.put(cacheKey, toCache));

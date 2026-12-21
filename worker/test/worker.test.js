@@ -129,11 +129,20 @@ test('tokens 3-175 days old: first 72 hours are requested and stage says so', as
     const u = String(url);
     const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
     if (u.includes('dexscreener')) return ok([{ chainId: 'solana', pairAddress: 'P', baseToken: { name: 'Old', symbol: 'OLD' }, liquidity: { usd: 1e6 }, pairCreatedAt: created * 1000 }]);
+    if (u.includes('/ohlcv/day')) { dayUrl = u; const d0 = created - (created % 86400); return ok({ data: { attributes: { ohlcv_list: [[d0, 1, 1, 1, 1, 50000], [d0 + 3 * 86400, 1, 1, 1, 1, 900000], [d0 + 29 * 86400, 1, 1, 1, 1, 2000]] } } }); }
     if (u.includes('geckoterminal')) { gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [[created + 5 * 3600, 1, 1, 1, 1, 900], [created + 2 * 3600, 1, 1, 1, 1, 100]] } } }); }
     return old(url);
   };
-  const r = await (await worker.fetch(req(`/api/check?address=${SOL}`), env(), ctx)).json();
+  let dayUrl = '';
+  siteData.corridors.daily_global = { p25: Array(30).fill(3), p50: Array(30).fill(4), p75: Array(30).fill(5), n: 40, basis: 'all tracked tokens', preliminary: true };
+  const r = await (await worker.fetch(req(`/api/check?address=${SOL}`, {}, '5.5.5.5'), { ...env(), SITE_URL: 'https://site3.test' }, ctx)).json();
+  delete siteData.corridors.daily_global;
   assert.ok(gtUrl.includes(`before_timestamp=${created + 73 * 3600}`), gtUrl);
+  assert.ok(dayUrl.includes('/ohlcv/day') && dayUrl.includes(`before_timestamp=${created - (created % 86400) + 31 * 86400}`), dayUrl);
+  assert.equal(r.daily.series.length, 30);
+  assert.ok(r.daily.series[3] > 5.9 && r.daily.series[29] > 3.2);
+  assert.equal(r.daily.corridor.preliminary, true);
+  assert.equal(r.daily.position, null); // older than 30 days: no "now" position
   assert.equal(r.stage.key, 'mature');
   assert.equal(r.window, 'launch');
   assert.equal(r.series.length, 72);
@@ -245,4 +254,30 @@ test('0x tokens are not analysed; the visitor is told which chain the token is o
   assert.match(body.error, /base, ethereum/);
   assert.match(body.error, /Solana tokens for now/);
   assert.ok(!seen.some((u) => u.includes('/tokens/v1/')));
+});
+
+test('daily candles: browser fallback when the provider refuses the server', async () => {
+  mockFetch();
+  const old = globalThis.fetch;
+  const created = NOW - 16 * 86400;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('dexscreener')) return ok([{ chainId: 'solana', pairAddress: 'P16', baseToken: { name: 'L', symbol: 'L' }, liquidity: { usd: 9e4 }, pairCreatedAt: created * 1000 }]);
+    if (u.includes('/ohlcv/day')) return new Response('slow', { status: 429 });
+    if (u.includes('geckoterminal')) return ok({ data: { attributes: { ohlcv_list: [[created + 3600, 1, 1, 1, 1, 500]] } } });
+    return old(url);
+  };
+  const e = env();
+  const first = await (await worker.fetch(req(`/api/check?address=${SOL}`, {}, '6.6.6.6'), e, ctx)).json();
+  assert.ok(first.dailyUrl && first.dailyUrl.includes('/ohlcv/day'));
+  assert.equal(first.daily, null); // filled in once the browser sends the candles
+  const d0 = created - (created % 86400);
+  const dailyCandles = [[d0, 1, 1, 1, 1, 1000], [d0 + 5 * 86400, 1, 1, 1, 1, 80000], [d0 + 15 * 86400, 1, 1, 1, 1, 9000]];
+  const r = await (await worker.fetch(req('/api/check', { method: 'POST', body: JSON.stringify({ address: SOL, candles: [[created + 3600, 1, 1, 1, 1, 500]], dailyCandles }) }, '6.6.6.6'), e, ctx)).json();
+  assert.equal(r.dailyUrl, undefined);
+  assert.equal(r.daily.ageD, 16);
+  assert.equal(r.daily.series.length, 17);
+  assert.equal(r.daily.lastFull, 15);
+  assert.ok(r.daily.series[5] > 4.8);
 });
