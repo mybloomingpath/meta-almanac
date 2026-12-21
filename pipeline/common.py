@@ -73,7 +73,9 @@ class Http:
                 log.warning("GET %s -> %s, backing off %ss", url, r.status_code, back)
                 time.sleep(back)
                 continue
-            if r.status_code == 404:
+            if r.status_code in (401, 403, 404):
+                # 401 = outside the free 180-day window, 403/404 = not available: no data, no retry
+                log.info("GET %s -> %s (no data)", url, r.status_code)
                 return None
             r.raise_for_status()
             return r.json()

@@ -73,6 +73,8 @@ def run(db: D1) -> dict:
     for r in toks:
         r["hourly"] = json.loads(r["hourly"]) if r["hourly"] else None
         r["daily"] = json.loads(r["daily"]) if r["daily"] else None
+        r["hourly"] = r["hourly"] or None  # [] = provider had no data
+        r["daily"] = r["daily"] or None
         if r["hourly"]:
             all_hourly.append(r["hourly"])
         if r["meta_id"] in names:

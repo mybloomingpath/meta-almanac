@@ -29,7 +29,7 @@ def run(db: D1) -> dict:
 
     rows = db.select_all(
         "SELECT t.address, t.pair_created_at, t.meta_id, s.hourly FROM tokens t JOIN series s ON s.address = t.address "
-        "WHERE s.hourly IS NOT NULL AND t.pair_created_at IS NOT NULL ORDER BY t.pair_created_at")
+        "WHERE s.hourly IS NOT NULL AND s.hourly != '[]' AND t.pair_created_at IS NOT NULL ORDER BY t.pair_created_at")
     metas = {m["id"]: m for m in (read_json(WEB_DATA / "metas.json", {}) or {}).get("metas", [])}
     if len(rows) < MIN_TOKENS:
         log.info("train: %s tokens with history, need %s; keeping current model", len(rows), MIN_TOKENS)

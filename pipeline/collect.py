@@ -128,10 +128,17 @@ def history(db: D1, http: Http) -> int:
     """Hourly history (first 120h) once a token is 5+ days old; daily history at 36+ days."""
     budget = env_int("GT_HISTORY_MAX", 600)
     t = now()
+    # The free API keeps only ~180 days: older tokens can never get launch history, mark them as done.
+    too_old = t - 175 * 86400
+    stale = db.query(
+        "SELECT t.address FROM tokens t LEFT JOIN series s ON s.address = t.address "
+        "WHERE t.pair_created_at IS NOT NULL AND t.pair_created_at < ? AND s.hourly IS NULL LIMIT 5000", [too_old])
+    for r in stale:
+        _save_series(db, r["address"], "hourly", [])
     need_h = db.query(
         "SELECT t.address, t.chain, t.pair_address, t.pair_created_at FROM tokens t LEFT JOIN series s ON s.address = t.address "
-        "WHERE t.pair_address IS NOT NULL AND t.pair_created_at IS NOT NULL AND t.pair_created_at < ? AND s.hourly IS NULL "
-        "ORDER BY (t.source = 'user') DESC, t.liquidity_usd DESC LIMIT ?", [t - SERIES_HOURS * 3600, budget])
+        "WHERE t.pair_address IS NOT NULL AND t.pair_created_at IS NOT NULL AND t.pair_created_at < ? AND t.pair_created_at >= ? "
+        "AND s.hourly IS NULL ORDER BY (t.source = 'user') DESC, t.liquidity_usd DESC LIMIT ?", [t - SERIES_HOURS * 3600, too_old, budget])
     done = 0
     for r in need_h:
         c0 = r["pair_created_at"]
@@ -139,6 +146,10 @@ def history(db: D1, http: Http) -> int:
                f"&before_timestamp={c0 + (SERIES_HOURS + 1) * 3600}&currency=usd")
         body = http.get(url)
         lst = (((body or {}).get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+        if not lst:  # no data from the provider: store an empty series so it is skipped, not counted as zeros
+            _save_series(db, r["address"], "hourly", [])
+            done += 1
+            continue
         hourly = [0.0] * SERIES_HOURS
         for c in lst:
             h = int((int(c[0]) - c0) // 3600)
@@ -149,14 +160,19 @@ def history(db: D1, http: Http) -> int:
     left = max(0, budget - done)
     need_d = db.query(
         "SELECT t.address, t.chain, t.pair_address, t.pair_created_at FROM tokens t JOIN series s ON s.address = t.address "
-        "WHERE t.pair_created_at < ? AND s.daily IS NULL AND s.hourly IS NOT NULL ORDER BY t.liquidity_usd DESC LIMIT ?",
-        [t - DAILY_DAYS * 86400, left])
+        "WHERE t.pair_created_at < ? AND t.pair_created_at >= ? AND s.daily IS NULL AND s.hourly IS NOT NULL AND s.hourly != '[]' "
+        "ORDER BY t.liquidity_usd DESC LIMIT ?",
+        [t - DAILY_DAYS * 86400, too_old, left])
     for r in need_d:
         c0 = r["pair_created_at"]
         url = (f"{GT}/networks/{r['chain']}/pools/{r['pair_address']}/ohlcv/day?aggregate=1&limit={DAILY_DAYS + 1}"
                f"&before_timestamp={c0 + (DAILY_DAYS + 1) * 86400}&currency=usd")
         body = http.get(url)
         lst = (((body or {}).get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+        if not lst:
+            _save_series(db, r["address"], "daily", [])
+            done += 1
+            continue
         daily = [0.0] * DAILY_DAYS
         day0 = c0 - c0 % 86400
         for c in lst:
