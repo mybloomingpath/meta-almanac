@@ -47,7 +47,7 @@ label.lbl { display: block; margin-top: 28px; color: var(--muted); font-size: 13
 
 .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid currentColor; white-space: nowrap; }
 .st-Early, .st-early { color: var(--lime); } .st-Peak, .st-peak { color: var(--amber); }
-.st-Cooling, .st-post_peak { color: var(--orange); } .st-Dead, .st-too_early { color: var(--muted); }
+.st-Cooling, .st-post_peak { color: var(--orange); } .st-Dead, .st-too_early, .st-mature { color: var(--muted); }
 
 .tokhead { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 32px; }
 .tokhead img { width: 40px; height: 40px; border-radius: 50%; background: var(--line); }
