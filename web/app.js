@@ -135,7 +135,19 @@
     btn.textContent = 'Checking…';
     out.append(h('div', { class: 'skeleton' }, 'Fetching pairs and volume history…'));
     api(`/api/check?address=${encodeURIComponent(address)}`)
-      .then((r) => out.replaceChildren(renderResult(r)))
+      .then(async (r) => {
+        out.replaceChildren(renderResult(r));
+        if (!r.candlesUrl) return;
+        // The data provider limited our server; fetch the history from this browser instead.
+        try {
+          const gt = await fetch(r.candlesUrl, { headers: { accept: 'application/json' } });
+          if (!gt.ok) return;
+          const body = await gt.json();
+          const candles = (body && body.data && body.data.attributes && body.data.attributes.ohlcv_list) || [];
+          const r2 = await api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: r.address, candles }) });
+          out.replaceChildren(renderResult(r2));
+        } catch (e) { /* keep the first result and its note */ }
+      })
       .catch((e) => out.replaceChildren(h('div', { class: 'err' }, e.message)))
       .finally(() => { btn.disabled = false; btn.textContent = 'Check'; });
   }
