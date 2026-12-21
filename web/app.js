@@ -178,16 +178,18 @@
     const c = r.corridor;
     const len = 72;
     const series = r.series || [];
+    const recent = r.window === 'recent';
+    const hasVol = series.some((v) => v > 0);
     const pad = (a) => Array.from({ length: len }, (_, i) => (a && a[i] != null ? a[i] : null));
     frag.append(h('div', { class: 'card chart', style: 'margin-top:12px' },
       h('div', { class: 'row', style: 'display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px' },
-        h('h2', {}, 'Hourly volume vs. similar tokens'),
+        h('h2', {}, recent ? 'Hourly volume, last 72 hours' : 'Hourly volume vs. similar tokens'),
         h('span', { class: 'legend' },
           h('span', {}, h('span', { style: 'color:var(--lime)' }, '━ '), 'this token'),
           c ? h('span', {}, h('span', { style: 'color:#8fa0b8' }, '┅ '), `median (${c.scope})`) : null,
           c ? h('span', {}, h('span', { style: 'color:#4a5a70' }, '■ '), 'middle 50%') : null)),
-      lineChart({
-        len, label: 'Hourly volume of this token compared with the range of similar tokens',
+      !hasVol ? h('p', { class: 'muted', style: 'margin:40px 0;text-align:center' }, r.note ? 'No hourly volume data loaded.' : 'No hourly trading volume in this window.') : lineChart({
+        len, label: recent ? 'Hourly volume of this token over the last 72 hours' : 'Hourly volume of this token compared with the range of similar tokens',
         band: c ? { lo: pad(c.p25), hi: pad(c.p75) } : null,
         lines: [
           ...(c ? [{ values: pad(c.p50), color: '#8fa0b8', dash: '6 5', width: 2 }] : []),
@@ -195,16 +197,22 @@
         ],
         marker: series.length && r.ageH < 72 ? { i: Math.min(series.length - 1, len - 1), value: series[Math.min(series.length - 1, len - 1)] } : null,
       }),
-      h('div', { class: 'scale' }, h('span', {}, '0 h'), h('span', { class: 'mid', style: 'color:var(--amber)' }, r.ageH >= 72 ? 'launch window' : `● now: ${hours(r.ageH)}`), h('span', {}, '72 h')),
-      h('p', { class: 'muted small', style: 'margin:8px 0 0' }, 'Log scale of USD volume per hour since the pool opened.' + (r.ageH >= 72 ? ' This token is older than 72 hours, so the chart shows its first 72.' : ''))));
+      recent
+        ? h('div', { class: 'scale' }, h('span', {}, '72 h ago'), h('span', { class: 'mid' }, 'recent trading'), h('span', {}, 'now'))
+        : h('div', { class: 'scale' }, h('span', {}, '0 h'), h('span', { class: 'mid', style: 'color:var(--amber)' }, r.ageH >= 72 ? 'launch window' : `● now: ${hours(r.ageH)}`), h('span', {}, '72 h')),
+      h('p', { class: 'muted small', style: 'margin:8px 0 0' }, recent
+        ? 'Log scale of USD volume per hour. The free data source keeps only the last 180 days, so for older tokens we show recent trading instead of the launch, with no comparison.'
+        : 'Log scale of USD volume per hour since the pool opened.' + (r.ageH >= 72 ? ' This token is older than 72 hours, so the chart shows its first 72.' : ''))));
 
     const why = [];
-    if (stage.key === 'mature') why.push('This token is older than 3 days. The stage model is built for the first 72 hours, so the chart shows how its launch compared with similar tokens.');
+    if (stage.key === 'mature') why.push(recent
+      ? 'This token is older than 6 months. The stage model is built for the first 72 hours of new tokens, so here you see only its recent trading.'
+      : 'This token is older than 3 days. The stage model is built for the first 72 hours, so the chart shows how its launch compared with similar tokens.');
     else if (stage.p == null) why.push('There is no hourly volume data for this token yet, so its stage cannot be judged.');
     else if (stage.key === 'too_early') why.push('The pool is under 2 hours old, so there is too little trading to compare.');
     else why.push(`Probability the volume peak is already behind it: ${prob(stage.p)} (${stage.source === 'model' ? 'trained model' : 'simple rule until the model has enough data'}).`);
     if (r.position) why.push(`Right now its hourly volume is ${r.position} of similar tokens at the same age.`);
-    if (r.ageH >= 72 && r.series && r.series.some((v) => v > 0)) {
+    if (r.ageH >= 72 && !recent && r.series && r.series.some((v) => v > 0)) {
       const pk = r.series.indexOf(Math.max(...r.series));
       why.push(`Its launch volume peaked at hour ${pk}.`);
     }
