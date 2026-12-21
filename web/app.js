@@ -23,6 +23,8 @@
     for (const kid of kids.flat()) if (kid) el.append(kid);
     return el;
   }
+  // Render a view; null/false entries (optional blocks) are skipped.
+  const show = (...nodes) => app.replaceChildren(...nodes.flat().filter((x) => x != null && x !== false));
   const tile = (k, v) => h('div', { class: 'card tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v));
   const badge = (txt, key) => h('span', { class: `badge st-${key || txt}` }, txt);
 
@@ -37,6 +39,10 @@
   };
   const pct = (x) => (x == null ? '—' : Math.round(x * 100) + '%');
   const prob = (x) => (x == null ? '—' : x >= 0.95 ? 'over 95%' : x <= 0.05 ? 'under 5%' : pct(x));
+  const monthYear = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString('en-US', { month: 'short', year: 'numeric' }) : '—');
+  const stageText = (m) => (m.stage === 'Long-running' ? `Long-running · ${m.wave || 'reading'}` : m.stage);
+  const stageKey = (m) => (m.stage === 'Long-running' ? (m.wave ? `wave-${m.wave}` : 'Long-running') : m.stage);
+  const metaBadge = (m) => badge(stageText(m), stageKey(m));
   const hours = (x) => (x == null ? '—' : x < 48 ? `${x} h` : `${Math.round(x / 24)} d`);
   const ago = (ts) => {
     if (!ts) return 'never';
@@ -60,12 +66,25 @@
 
   // ---------- charts ----------
   // Lines and bands over hours/days. series: [{values, color, dash, width}], band: {lo, hi}
-  function lineChart({ lines = [], band = null, marker = null, len, label }) {
-    const W = window.innerWidth < 600 ? 420 : 900, H = 220, T = 10, B = 204;
+  // usd: values are log10(1 + USD); draws $100 / $1k / $10k ... gridlines with labels.
+  function lineChart({ lines = [], band = null, marker = null, len, label, usd = false }) {
+    const small = window.innerWidth < 600;
+    const W = small ? 420 : 900, H = 220, T = 10, B = 204, L = usd ? (small ? 62 : 48) : 0;
     const all = [...lines.flatMap((l) => l.values), ...(band ? band.hi : [])].filter((v) => v != null);
-    const max = Math.max(0.0001, ...all) * 1.08;
-    const X = (i) => ((i / Math.max(1, len - 1)) * W).toFixed(1);
+    const max = Math.max(usd ? 2.2 : 0.0001, ...all) * 1.08;
+    const X = (i) => (L + (i / Math.max(1, len - 1)) * (W - L)).toFixed(1);
     const Y = (v) => (B - (v / max) * (B - T)).toFixed(1);
+    const grid = [];
+    if (usd) {
+      const names = { 2: '$100', 3: '$1k', 4: '$10k', 5: '$100k', 6: '$1M', 7: '$10M' };
+      for (let k = 2; k <= 7; k++) {
+        if (k > max) break;
+        grid.push(s('line', { x1: L, y1: Y(k), x2: W, y2: Y(k), stroke: '#2a2b26', 'stroke-dasharray': '2 6' }));
+        const t = s('text', { x: 0, y: (+Y(k) + 4).toFixed(1), fill: '#a3a49c', 'font-size': small ? 17 : 12, 'font-family': 'JetBrains Mono, monospace' });
+        t.textContent = names[k];
+        grid.push(t);
+      }
+    }
     const path = (vals) => {
       let d = '', pen = false;
       vals.forEach((v, i) => {
@@ -75,7 +94,7 @@
       });
       return d.trim();
     };
-    const kids = [s('line', { x1: 0, y1: B, x2: W, y2: B, stroke: '#3a3b35' })];
+    const kids = [...grid, s('line', { x1: L, y1: B, x2: W, y2: B, stroke: '#3a3b35' })];
     if (band) {
       const idx = band.hi.map((v, i) => i).filter((i) => band.hi[i] != null && band.lo[i] != null);
       if (idx.length > 1) {
@@ -121,14 +140,14 @@
 
   // ---------- views ----------
   function viewCheck(address) {
-    const input = h('input', { id: 'ca', placeholder: 'Paste a token contract address', autocomplete: 'off', spellcheck: 'false', value: address || '' });
+    const input = h('input', { id: 'ca', placeholder: 'Paste a Solana token contract address', autocomplete: 'off', spellcheck: 'false', value: address || '' });
     const btn = h('button', { class: 'btn', type: 'submit' }, 'Check');
     const out = h('div');
     const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); const v = input.value.trim(); if (v) location.hash = `#/token/${encodeURIComponent(v)}`; } }, input, btn);
-    app.replaceChildren(
+    show(
       h('h1', {}, 'Where is this token in its cycle?'),
       h('p', { class: 'lead' }, 'Paste a contract. We find its meta and lay its volume over the history of similar tokens.'),
-      h('label', { class: 'lbl', for: 'ca' }, 'Token contract (Solana or Base)'),
+      h('label', { class: 'lbl', for: 'ca' }, 'Solana token contract'),
       form, out);
     if (!address) { out.append(trendingBlock()); input.focus(); return; }
     btn.disabled = true;
@@ -160,12 +179,18 @@
       r.imageUrl ? h('img', { src: r.imageUrl, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : null,
       h('span', { class: 'nm' }, r.symbol ? `$${r.symbol}` : r.name || 'Token'),
       badge(stage.label || '—', stage.key),
-      h('span', { class: 'muted small' }, m ? `meta: ${m.name} · ${m.source}${m.conf ? ` · ${pct(m.conf)} match` : ''}` : 'meta: not matched yet')));
+      h('span', { class: 'muted small' }, m ? `meta: ${m.name} · ${m.curated ? 'curated by DexScreener' : `${m.source}${m.conf ? ` · ${pct(m.conf)} match` : ''}`}` : 'meta: not matched yet')));
     frag.append(h('div', { class: 'grid g4' },
       tile('Age (first pool)', hours(r.ageH)), tile('Market cap', usd(r.marketCap)), tile('Liquidity', usd(r.liquidityUsd)), tile('24h volume', usd(r.vol24))));
 
     const clocks = h('div', { class: 'grid g2' });
-    if (m && m.ageDays != null) {
+    if (m && m.longRunning) {
+      const waveTxt = m.wave ? { Revival: 'Revival: volume rising again', Steady: 'Steady: volume holding', Fading: 'Fading: volume dropping' }[m.wave] : 'wave: reading nightly volume, needs 8 nights';
+      clocks.append(h('div', { class: 'card clock' },
+        h('div', { class: 'row' }, h('strong', {}, `Meta · ${m.name}`), h('span', { class: 'mono', style: 'color:var(--amber)' }, `since ${monthYear(m.firstTokenAt)}`)),
+        h('div', { style: 'margin-top:12px' }, metaBadge({ stage: 'Long-running', wave: m.wave })),
+        h('div', { class: 'scale' }, h('span', { class: 'mid' }, waveTxt))));
+    } else if (m && m.ageDays != null) {
       const win = m.peakWindowDays;
       const max = Math.max(40, Math.ceil(m.ageDays * 1.15));
       clocks.append(clock(`Meta clock · ${m.name}`, `day ${Math.floor(m.ageDays)}`, m.ageDays, max, win, 'day 0', `day ${max}`, win ? `typical peak: day ${win[0]}–${win[1]}` : 'peak window: not enough history yet'));
@@ -183,13 +208,13 @@
     const pad = (a) => Array.from({ length: len }, (_, i) => (a && a[i] != null ? a[i] : null));
     frag.append(h('div', { class: 'card chart', style: 'margin-top:12px' },
       h('div', { class: 'row', style: 'display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px' },
-        h('h2', {}, recent ? 'Hourly volume, last 72 hours' : 'Hourly volume vs. similar tokens'),
+        h('h2', {}, recent ? 'Hourly volume, last 72 hours' : c ? 'Hourly volume vs. similar tokens' : r.ageH >= 72 ? 'Hourly volume, first 72 hours' : 'Hourly volume so far'),
         h('span', { class: 'legend' },
           h('span', {}, h('span', { style: 'color:var(--lime)' }, '━ '), 'this token'),
-          c ? h('span', {}, h('span', { style: 'color:#8fa0b8' }, '┅ '), `median (${c.scope})`) : null,
+          c ? h('span', {}, h('span', { style: 'color:#8fa0b8' }, '┅ '), `median (${c.scope === 'meta' ? 'this meta' : c.basis || 'all tokens'}${c.preliminary ? ', preliminary' : ''})`) : null,
           c ? h('span', {}, h('span', { style: 'color:#4a5a70' }, '■ '), 'middle 50%') : null)),
       !hasVol ? h('p', { class: 'muted', style: 'margin:40px 0;text-align:center' }, r.note ? 'No hourly volume data loaded.' : 'No hourly trading volume in this window.') : lineChart({
-        len, label: recent ? 'Hourly volume of this token over the last 72 hours' : 'Hourly volume of this token compared with the range of similar tokens',
+        len, usd: true, label: recent ? 'Hourly volume of this token over the last 72 hours' : 'Hourly volume of this token compared with the range of similar tokens',
         band: c ? { lo: pad(c.p25), hi: pad(c.p75) } : null,
         lines: [
           ...(c ? [{ values: pad(c.p50), color: '#8fa0b8', dash: '6 5', width: 2 }] : []),
@@ -202,7 +227,8 @@
         : h('div', { class: 'scale' }, h('span', {}, '0 h'), h('span', { class: 'mid', style: 'color:var(--amber)' }, r.ageH >= 72 ? 'launch window' : `● now: ${hours(r.ageH)}`), h('span', {}, '72 h')),
       h('p', { class: 'muted small', style: 'margin:8px 0 0' }, recent
         ? 'Log scale of USD volume per hour. The free data source keeps only the last 180 days, so for older tokens we show recent trading instead of the launch, with no comparison.'
-        : 'Log scale of USD volume per hour since the pool opened.' + (r.ageH >= 72 ? ' This token is older than 72 hours, so the chart shows its first 72.' : ''))));
+        : 'Log scale of USD volume per hour since the pool opened.' + (r.ageH >= 72 ? ' This token is older than 72 hours, so the chart shows its first 72.' : '')
+          + (c && c.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived, so it may look stronger than a typical launch.' : ''))));
 
     const why = [];
     if (stage.key === 'mature') why.push(recent
@@ -216,8 +242,9 @@
       const pk = r.series.indexOf(Math.max(...r.series));
       why.push(`Its launch volume peaked at hour ${pk}.`);
     }
-    if (m && m.peakWindowDays && m.ageDays > m.peakWindowDays[1]) why.push(`The meta itself is older than the usual peak window, and late tokens in a mature meta rarely get a second wave.`);
-    if (m && m.peakWindowDays && m.ageDays <= m.peakWindowDays[1]) why.push('The meta is still inside its usual peak window.');
+    if (m && m.longRunning) why.push(`The meta “${m.name}” has been around since ${monthYear(m.firstTokenAt)}.` + (m.wave === 'Revival' ? ' Its volume is rising again: a new wave.' : m.wave === 'Fading' ? ' Its volume is dropping: late tokens rarely do well here.' : m.wave === 'Steady' ? ' Its volume is holding steady.' : ' Its current wave needs a few more nights of data.'));
+    else if (m && m.peakWindowDays && m.ageDays > m.peakWindowDays[1]) why.push(`The meta itself is older than the usual peak window, and late tokens in a mature meta rarely get a second wave.`);
+    if (m && !m.longRunning && m.peakWindowDays && m.ageDays <= m.peakWindowDays[1]) why.push('The meta is still inside its usual peak window.');
     if (r.note) why.push(r.note);
 
     frag.append(h('div', { class: 'grid g2' },
@@ -279,67 +306,80 @@
     return wrap;
   }
 
+  const peakCell = (m) => (m.long_running ? `since ${monthYear(m.first_token_at)}` : m.peak_day != null ? `day ${m.peak_day}` : 'rising');
+  const lifeCell = (m) => (m.long_running ? `${Math.floor(m.age_days)} d so far` : m.lifespan_days ? `${m.lifespan_days} d` : 'active');
+  const matchCell = (m) => (m.source === 'dexscreener' ? 'curated' : pct(m.conf_avg));
+
   async function viewMetas(filter = 'all') {
     const d = await data('metas');
     const metas = (d && d.metas) || [];
-    const keep = (m) => filter === 'all' || (filter === 'active' && m.stage !== 'Dead') || (filter === 'dead' && m.stage === 'Dead') || (filter === 'early' && m.stage === 'Early');
-    const peaks = metas.map((m) => m.peak_day).filter((x) => x != null).sort((a, b) => a - b);
+    const keep = (m) => filter === 'all'
+      || (filter === 'active' && m.stage !== 'Dead' && m.wave !== 'Fading')
+      || (filter === 'dead' && (m.stage === 'Dead' || m.wave === 'Fading'))
+      || (filter === 'early' && (m.stage === 'Early' || m.wave === 'Revival'));
+    const peaks = metas.filter((m) => !m.long_running).map((m) => m.peak_day).filter((x) => x != null).sort((a, b) => a - b);
     const a7 = metas.map((m) => m.alive7).filter((x) => x != null);
-    app.replaceChildren(
+    show(
       h('h1', {}, 'How memecoin metas live and die'),
       h('p', { class: 'lead' }, 'An automatic archive of narratives: days to peak, how many tokens survive, and when it is already late.'),
       h('div', { class: 'grid g4', style: 'margin-top:28px' },
-        tile('Median days to peak', peaks.length ? String(peaks[Math.floor(peaks.length / 2)]) : '—'),
+        tile('Median days to peak (new metas)', peaks.length ? String(peaks[Math.floor(peaks.length / 2)]) : '—'),
         tile('Tokens still trading at day 7', a7.length ? pct(a7.reduce((x, y) => x + y, 0) / a7.length) : '—'),
         tile('Metas in the archive', String(metas.length)),
         tile('Tokens tracked', d && d.tracked_tokens != null ? d.tracked_tokens.toLocaleString('en-US') : '—')),
       h('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;margin-top:32px' },
-        [['all', 'All'], ['active', 'Active'], ['early', 'New'], ['dead', 'Dead']].map(([id, label]) => h('a', { class: `pill ${filter === id ? 'on' : ''}`, href: `#/metas/${id}` }, label))),
+        [['all', 'All'], ['active', 'Active'], ['early', 'New or reviving'], ['dead', 'Dead or fading']].map(([id, label]) => h('a', { class: `pill ${filter === id ? 'on' : ''}`, href: `#/metas/${id}` }, label))),
       metas.length
         ? h('div', { class: 'table' }, h('div', { class: 'inner' },
-            h('div', { class: 'tr head' }, ...['Meta', 'Stage', 'Tokens', 'Alive day 7', 'Peak', 'Lifespan', 'Match'].map((x) => h('span', {}, x))),
+            h('div', { class: 'tr head' }, ...['Meta', 'Stage', 'Tokens', 'Alive day 7', 'Peak', 'Lifespan', 'Grouping'].map((x) => h('span', {}, x))),
             metas.filter(keep).map((m) => h('a', { class: 'tr', href: `#/meta/${m.id}` },
-              h('strong', {}, m.name), h('span', {}, badge(m.stage)),
+              h('strong', {}, m.name), h('span', {}, metaBadge(m)),
               h('span', { class: 'mono' }, m.tokens.toLocaleString('en-US')), h('span', { class: 'mono' }, pct(m.alive7)),
-              h('span', { class: 'mono' }, m.peak_day != null ? `day ${m.peak_day}` : 'rising'),
-              h('span', { class: 'mono' }, m.lifespan_days ? `${m.lifespan_days} d` : 'active'),
-              h('span', { class: 'mono muted' }, pct(m.conf_avg))))))
+              h('span', { class: 'mono' }, peakCell(m)),
+              h('span', { class: 'mono' }, lifeCell(m)),
+              h('span', { class: 'mono muted' }, matchCell(m))))))
         : h('div', { class: 'warn' }, 'The archive is filling up. Metas appear after the first nightly runs, once enough tokens with history are collected.'));
   }
 
   async function viewMeta(id) {
     const [d, cor] = await Promise.all([data('metas'), data('corridors')]);
     const m = ((d && d.metas) || []).find((x) => x.id === id);
-    if (!m) { app.replaceChildren(h('h1', {}, 'Meta not found'), h('p', { class: 'lead' }, 'It may have been merged into another meta.'), h('a', { href: '#/metas' }, '← All metas')); return; }
+    if (!m) { show(h('h1', {}, 'Meta not found'), h('p', { class: 'lead' }, 'It may have been merged into another meta.'), h('a', { href: '#/metas' }, '← All metas')); return; }
     const c = cor && cor.metas && cor.metas[id];
     const daily = m.daily || [];
     const peakI = m.peak_day != null ? m.peak_day : null;
-    app.replaceChildren(
+    show(
       h('p', { style: 'margin:32px 0 0' }, h('a', { href: '#/metas' }, '← All metas')),
-      h('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-top:8px' }, h('h1', { style: 'margin:0' }, m.name), badge(m.stage)),
+      h('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-top:8px' }, h('h1', { style: 'margin:0' }, m.name), metaBadge(m)),
       h('div', { class: 'chips' }, (m.terms || []).map((t) => h('span', { class: 'chip' }, t))),
       m.description ? h('p', { class: 'lead', style: 'margin-top:12px' }, m.description) : null,
-      h('p', { class: 'muted small', style: 'margin:10px 0 0' }, `${m.source === 'dexscreener' ? 'Seeded from DexScreener’s curated metas, extended automatically' : 'Grouped automatically'} · average match ${pct(m.conf_avg)} · ${pct(m.confirmed_share)} of tokens confirmed`),
+      h('p', { class: 'muted small', style: 'margin:10px 0 0' }, m.source === 'dexscreener'
+        ? 'Curated by DexScreener’s moderators, extended automatically'
+        : `Grouped automatically · average match ${pct(m.conf_avg)} · ${pct(m.confirmed_share)} of tokens confirmed by visitors`),
+      m.long_running ? h('div', { class: 'warn' }, `This meta started in ${monthYear(m.first_token_at)}, before the free data window, so instead of a peak day it gets a wave from the volume we record every night: Revival, Steady or Fading. ${m.wave ? '' : `Its wave appears after 8 nights of records (now ${m.recorded_days}).`}`) : null,
       h('div', { class: 'grid g6', style: 'margin-top:24px' },
         tile('Tokens', m.tokens.toLocaleString('en-US')), tile('Alive at day 7', pct(m.alive7)), tile('Alive at day 30', pct(m.alive30)),
-        tile('Peak', peakI != null ? `day ${peakI}` : 'rising'), tile('Lifespan', m.lifespan_days ? `${m.lifespan_days} d` : 'active'),
-        tile('Leader appeared after', hours(m.lead_hours))),
+        m.long_running ? tile('Wave', m.wave || 'reading') : tile('Peak', peakCell(m)),
+        tile(m.long_running ? 'Running since' : 'Lifespan', m.long_running ? monthYear(m.first_token_at) : lifeCell(m)),
+        m.long_running ? tile('24h volume', usd(m.vol24)) : tile('Leader appeared after', hours(m.lead_hours))),
       h('div', { class: 'card chart', style: 'margin-top:12px' },
-        h('h2', {}, 'Life cycle: total daily volume'),
-        lineChart({ len: Math.max(2, daily.length), label: 'Daily volume of the meta relative to its peak', lines: [{ values: daily, color: '#c6f432' }], marker: peakI != null ? { i: peakI, value: daily[peakI] } : null }),
-        h('div', { class: 'scale' }, h('span', {}, 'day 0'), h('span', { class: 'mid', style: 'color:var(--amber)' }, peakI != null ? `● peak: day ${peakI}` : ''), h('span', {}, `day ${Math.max(0, daily.length - 1)}`))),
+        h('h2', {}, m.long_running ? 'Total daily volume, nights recorded so far' : 'Life cycle: total daily volume'),
+        daily.length < 2
+          ? h('p', { class: 'muted', style: 'margin:32px 0;text-align:center' }, 'Not enough nights recorded yet. The chart fills in as the site records this meta every night.')
+          : lineChart({ len: daily.length, label: 'Daily volume of the meta relative to its highest day', lines: [{ values: daily, color: '#c6f432' }], marker: peakI != null ? { i: peakI, value: daily[peakI] } : null }),
+        h('div', { class: 'scale' }, h('span', {}, m.daily_start ? m.daily_start : 'day 0'), h('span', { class: 'mid', style: 'color:var(--amber)' }, peakI != null ? `● peak: day ${peakI}` : ''), h('span', {}, m.long_running ? 'last night' : `day ${Math.max(0, daily.length - 1)}`))),
       c ? h('div', { class: 'card chart', style: 'margin-top:12px' },
         h('h2', {}, 'First 72 hours of a typical token in this meta'),
-        lineChart({ len: 72, label: 'Hourly volume corridor for tokens in this meta', band: { lo: c.p25, hi: c.p75 }, lines: [{ values: c.p50, color: '#8fa0b8', dash: '6 5', width: 2 }] }),
+        lineChart({ len: 72, usd: true, label: 'Hourly volume corridor for tokens in this meta', band: { lo: c.p25, hi: c.p75 }, lines: [{ values: c.p50, color: '#8fa0b8', dash: '6 5', width: 2 }] }),
         h('div', { class: 'scale' }, h('span', {}, '0 h'), h('span', { class: 'mid' }, m.token_peak_window ? `typical token peak: ${m.token_peak_window[0]}–${m.token_peak_window[1]} h` : ''), h('span', {}, '72 h')),
-        h('p', { class: 'muted small', style: 'margin:8px 0 0' }, `Based on ${c.n} tokens. Band = middle 50%, line = median, log scale.`)) : null,
+        h('p', { class: 'muted small', style: 'margin:8px 0 0' }, `Based on ${c.n} tokens. Band = middle 50%, line = median, log scale.${c.preliminary ? ' Preliminary: few tokens so far.' : ''}`)) : null,
       h('a', { class: 'btn ghost', href: `#/compare?a=${id}`, style: 'display:inline-flex;align-items:center;text-decoration:none;margin-top:20px' }, 'Compare with another meta →'));
   }
 
   async function viewCompare(q) {
     const d = await data('metas');
     const metas = (d && d.metas) || [];
-    if (metas.length < 2) { app.replaceChildren(h('h1', {}, 'Compare two metas'), h('div', { class: 'warn' }, 'You need at least two metas in the archive to compare.')); return; }
+    if (metas.length < 2) { show(h('h1', {}, 'Compare two metas'), h('div', { class: 'warn' }, 'You need at least two metas in the archive to compare.')); return; }
     const a = metas.find((m) => m.id === q.get('a')) || metas[0];
     const b = metas.find((m) => m.id === q.get('b') && m.id !== a.id) || metas.find((m) => m.id !== a.id);
     const pick = (key) => (e) => { const p = new URLSearchParams({ a: a.id, b: b.id }); p.set(key, e.target.value); location.hash = `#/compare?${p}`; };
@@ -347,11 +387,12 @@
       h('span', {}, h('span', { style: `color:${color}` }, '━ '), label),
       h('select', { class: 'field', onchange: pick(key) }, metas.map((m) => h('option', { value: m.id, selected: m.id === cur.id }, m.name))));
     const len = Math.max(a.daily.length, b.daily.length, 2);
-    const rows = [['Stage', a.stage, b.stage], ['Tokens', a.tokens, b.tokens], ['Alive at day 7', pct(a.alive7), pct(b.alive7)], ['Alive at day 30', pct(a.alive30), pct(b.alive30)],
-      ['Peak', a.peak_day != null ? `day ${a.peak_day}` : 'rising', b.peak_day != null ? `day ${b.peak_day}` : 'rising'],
-      ['Lifespan', a.lifespan_days ? `${a.lifespan_days} d` : 'active', b.lifespan_days ? `${b.lifespan_days} d` : 'active'],
+    const rows = [['Stage', stageText(a), stageText(b)], ['Tokens', a.tokens, b.tokens], ['Alive at day 7', pct(a.alive7), pct(b.alive7)], ['Alive at day 30', pct(a.alive30), pct(b.alive30)],
+      ['Peak', peakCell(a), peakCell(b)],
+      ['Lifespan', lifeCell(a), lifeCell(b)],
+      ['24h volume', usd(a.vol24), usd(b.vol24)],
       ['Leader appeared after', hours(a.lead_hours), hours(b.lead_hours)]];
-    app.replaceChildren(
+    show(
       h('h1', {}, 'Compare two metas'),
       h('div', { style: 'display:flex;flex-wrap:wrap;gap:16px;margin-top:24px' }, sel(a, 'a', '#c6f432', 'Meta A'), sel(b, 'b', '#6ec1ff', 'Meta B')),
       h('div', { class: 'card chart', style: 'margin-top:20px' },
@@ -365,7 +406,7 @@
   function viewTicker(q) {
     const input = h('input', { id: 'tk', placeholder: 'e.g. HIPPO', value: q || '', autocomplete: 'off' });
     const out = h('div');
-    app.replaceChildren(
+    show(
       h('h1', {}, 'Check a ticker before you launch'),
       h('p', { class: 'lead' }, 'How many tokens already used this name, how many still trade, and which meta it lands in.'),
       h('label', { class: 'lbl', for: 'tk' }, 'Name or ticker'),

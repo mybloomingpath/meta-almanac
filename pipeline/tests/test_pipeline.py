@@ -261,7 +261,10 @@ def test_dexscreener_metas_seed_the_archive_on_day_one(env):
     metas = json.loads((tmp / "web" / "metas.json").read_text())["metas"]
     zoo = next(m for m in metas if m["id"] == "dx-zoo-animals")
     assert zoo["name"] == "Zoo Animals" and zoo["source"] == "dexscreener" and zoo["description"] == "Viral zoo animals"
-    assert zoo["peak_day"] is not None and zoo["token_peak_window"]
+    # its first token is 45 days old: a long-running meta, judged by its wave, not a peak day
+    assert zoo["stage"] == "Long-running" and zoo["long_running"] and zoo["peak_day"] is None
+    assert zoo["wave"] is None and zoo["recorded_days"] == 1  # a wave needs 8 nights of records
+    assert zoo["token_peak_window"]
     cor = json.loads((tmp / "web" / "corridors.json").read_text())
     assert "dx-zoo-animals" in cor["metas"]
     # the auto-clustered hippo duplicate must not replace the curated meta
@@ -276,3 +279,62 @@ def test_tokens_past_the_free_180_day_window_are_skipped(env):
     db.query("INSERT INTO tokens (address, chain, pair_address, pair_created_at, first_seen, name) VALUES ('OLD1', 'solana', 'POOL_OLD', ?, ?, 'Old')", [t - 400 * 86400, t])
     collect.history(db, http)  # the fake provider raises on unknown pools, so a call would fail the test
     assert db.query("SELECT hourly FROM series WHERE address = 'OLD1'")[0]["hourly"] == "[]"
+
+
+def test_meta_wave():
+    import build
+    assert build.meta_wave([1] * 5) is None
+    assert build.meta_wave([10] * 20 + [20] * 7) == "Revival"
+    assert build.meta_wave([10] * 20 + [5] * 7) == "Fading"
+    assert build.meta_wave([10] * 20 + [11] * 7) == "Steady"
+
+
+def test_young_meta_gets_lifecycle_and_unknown_alive_stays_unknown(env):
+    collect, classify, build, train = env["mods"]
+    db, tmp = env["db"], env["tmp"]
+    import common
+    t = common.now()
+    rows = []
+    for i in range(8):
+        created = t - (12 - i) * 86400
+        rows.append((f"Y{i}", "solana", f"P{i}", created, t, "Young Meme", "YNG", "m-young", 0.9, 5000, t, None))
+    db.insert_many("tokens", ["address", "chain", "pair_address", "pair_created_at", "first_seen", "name", "symbol", "meta_id",
+                              "meta_conf", "vol24", "vol24_at", "vol24_d7"], rows)
+    hourly = json.dumps([100 * (h + 1) if h < 10 else 1000 / (h - 8) for h in range(120)])
+    db.insert_many("series", ["address", "hourly", "updated_at"], [(f"Y{i}", hourly, t) for i in range(8)])
+    common.write_json(tmp / "state" / "metas.json", {"embedder": "hashing", "metas": {"m-young": {"name": "Young", "created_at": t, "centroid": []}}})
+    build.run(db)
+    m = next(x for x in json.loads((tmp / "web" / "metas.json").read_text())["metas"] if x["id"] == "m-young")
+    assert not m["long_running"] and m["stage"] in ("Early", "Peak", "Cooling", "Dead") and m["peak_day"] is not None
+    assert m["alive7"] is None and m["alive7_n"] == 0  # never observed at day 7: unknown, not 0%
+    assert m["lead_hours"] is not None and m["vol24"] == 40000
+
+
+def test_non_memes_are_excluded(env):
+    collect, classify, build, train = env["mods"]
+    db, http = env["db"], env["http"]
+    collect.discover(db, http)
+    collect.refresh(db, http)
+    import common
+    t = common.now()
+    db.query("INSERT INTO tokens (address, chain, first_seen, pair_created_at, name, symbol, description, meta_id, pinned) "
+             "VALUES ('XS1', 'solana', ?, ?, 'Apple xStock', 'AAPLx', 'a tracker certificate issued as SPL token', 'dx-stocks', 1)", [t, t - 86400])
+    db.query("INSERT INTO tokens (address, chain, first_seen, pair_created_at, name, symbol) VALUES ('USD1', 'solana', ?, ?, 'USD Coin', 'USDC')", [t, t])
+    out = classify.run(db)
+    assert out["excluded"] == 2
+    rows = {r["address"]: r for r in db.query("SELECT address, excluded, meta_id, pinned FROM tokens WHERE address IN ('XS1', 'USD1')")}
+    assert rows["XS1"] == {"address": "XS1", "excluded": 1, "meta_id": None, "pinned": 0}
+    assert rows["USD1"]["excluded"] == 1
+
+
+def test_corridor_is_flagged_preliminary_until_enough_launch_cohort(env):
+    collect, classify, build, train = env["mods"]
+    db, http, tmp = env["db"], env["http"], env["tmp"]
+    collect.discover(db, http)
+    collect.refresh(db, http)
+    collect.history(db, http)
+    classify.run(db)
+    build.run(db)
+    g = json.loads((tmp / "web" / "corridors.json").read_text())["global"]
+    # every fake token was first seen days after launch, so none count as launch cohort
+    assert g["preliminary"] is True and g["basis"] == "all tracked tokens"

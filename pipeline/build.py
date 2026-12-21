@@ -1,4 +1,12 @@
-"""Build the site's data files: metas.json (archive + stats) and corridors.json."""
+"""Build the site's data files: metas.json (archive + stats) and corridors.json.
+
+Two kinds of meta:
+- Young metas (first token under 30 days ago): we have their whole history, so
+  they get a life-cycle stage (Early / Peak / Cooling / Dead), peak day and lifespan.
+- Long-running metas (first token 30+ days ago, often years): their early history
+  is beyond the free data window, so they get a "wave" instead, from the volume
+  the site records every night: Revival / Steady / Fading.
+"""
 from __future__ import annotations
 
 import json
@@ -11,7 +19,11 @@ from common import STATE_DIR, WEB_DATA, D1, log, now, read_json, write_json
 from features import HOURS, log1p10
 
 MIN_CORRIDOR_TOKENS = 8
-ALIVE_USD = 1000  # "still trading" = at least $1k volume in a day
+COHORT_MIN = 30          # launch-cohort corridor once this many tokens were found young
+ALIVE_USD = 1000         # "still trading" = at least $1k volume in a day
+LONG_RUNNING_DAYS = 30
+WAVE_MIN_DAYS = 8        # nightly records needed before a wave is shown
+FRESH_S = 2 * 86400      # a token's 24h volume counts if refreshed within this window
 
 
 def _day(ts: int) -> str:
@@ -23,18 +35,18 @@ def _pct(vals: list[float], q: float) -> float:
 
 
 def record_meta_daily(db: D1) -> None:
-    """Today's total 24h volume per meta, from tokens up to 35 days old."""
+    """Tonight's total 24h volume per meta, from tokens whose volume was refreshed recently."""
     t = now()
     rows = db.query(
         "SELECT meta_id, SUM(COALESCE(vol24, 0)) AS vol, COUNT(*) AS n FROM tokens "
-        "WHERE meta_id IS NOT NULL AND COALESCE(pair_created_at, first_seen) > ? GROUP BY meta_id", [t - 35 * 86400])
+        "WHERE meta_id IS NOT NULL AND excluded = 0 AND vol24_at > ? GROUP BY meta_id", [t - FRESH_S])
     db.insert_many("meta_daily", ["meta_id", "day", "vol", "tokens"],
                    [(r["meta_id"], _day(t), float(r["vol"] or 0), int(r["n"])) for r in rows],
                    "ON CONFLICT(meta_id, day) DO UPDATE SET vol = excluded.vol, tokens = excluded.tokens")
 
 
 def meta_stage(daily: list[float]) -> tuple[str, int | None, int | None]:
-    """(stage, peak_day, lifespan_days) from a meta's daily volume series."""
+    """(stage, peak_day, lifespan_days) for a young meta from its full daily volume series."""
     if not daily or max(daily) <= 0:
         return "Early", None, None
     peak = int(np.argmax(daily))
@@ -51,6 +63,18 @@ def meta_stage(daily: list[float]) -> tuple[str, int | None, int | None]:
     return "Cooling", peak, None
 
 
+def meta_wave(recorded: list[float]) -> str | None:
+    """Revival / Steady / Fading: last 7 nights vs the up-to-30 nights before them."""
+    if len(recorded) < WAVE_MIN_DAYS:
+        return None
+    last = float(np.mean(recorded[-7:]))
+    prev = float(np.mean(recorded[-37:-7]))
+    if prev <= 0:
+        return "Revival" if last > 0 else "Fading"
+    r = last / prev
+    return "Revival" if r >= 1.3 else "Fading" if r <= 0.7 else "Steady"
+
+
 def run(db: D1) -> dict:
     t = now()
     record_meta_daily(db)
@@ -60,9 +84,9 @@ def run(db: D1) -> dict:
     extra = {k: {"source": v.get("source", "auto"), "description": v.get("description") or None} for k, v in state["metas"].items()}
 
     toks = db.select_all(
-        "SELECT t.address, t.meta_id, t.meta_conf, t.pinned, t.pair_created_at, t.first_seen, t.vol24, t.vol24_d7, t.vol24_d30, "
-        "t.liquidity_usd, s.hourly, s.daily FROM tokens t LEFT JOIN series s ON s.address = t.address "
-        "WHERE t.meta_id IS NOT NULL OR s.hourly IS NOT NULL ORDER BY t.address")
+        "SELECT t.address, t.meta_id, t.meta_conf, t.pinned, t.pair_created_at, t.first_seen, t.source, t.vol24, t.vol24_at, "
+        "t.vol24_d7, t.vol24_d30, t.liquidity_usd, s.hourly, s.daily FROM tokens t LEFT JOIN series s ON s.address = t.address "
+        "WHERE t.excluded = 0 AND (t.meta_id IS NOT NULL OR s.hourly IS NOT NULL) ORDER BY t.address")
     md = db.select_all("SELECT meta_id, day, vol FROM meta_daily ORDER BY meta_id, day")
     daily_rec: dict[str, dict[str, float]] = defaultdict(dict)
     for r in md:
@@ -70,13 +94,16 @@ def run(db: D1) -> dict:
 
     by_meta: dict[str, list[dict]] = defaultdict(list)
     all_hourly: list[list[float]] = []
+    cohort_hourly: list[list[float]] = []
     for r in toks:
-        r["hourly"] = json.loads(r["hourly"]) if r["hourly"] else None
-        r["daily"] = json.loads(r["daily"]) if r["daily"] else None
-        r["hourly"] = r["hourly"] or None  # [] = provider had no data
-        r["daily"] = r["daily"] or None
+        r["hourly"] = (json.loads(r["hourly"]) if r["hourly"] else None) or None  # [] = provider had no data
+        r["daily"] = (json.loads(r["daily"]) if r["daily"] else None) or None
+        created = r["pair_created_at"] or r["first_seen"]
         if r["hourly"]:
             all_hourly.append(r["hourly"])
+            # found within 2 days of launch, before anyone knew whether it would survive
+            if r["source"] == "discovery" and r["first_seen"] - created < 2 * 86400:
+                cohort_hourly.append(r["hourly"])
         if r["meta_id"] in names:
             by_meta[r["meta_id"]].append(r)
 
@@ -96,71 +123,110 @@ def run(db: D1) -> dict:
             return None
         return [int(np.percentile(peaks, 25)), int(np.percentile(peaks, 75))]
 
-    corridors = {"hours": HOURS, "generated_at": t, "global": corridor(all_hourly), "metas": {}}
+    # Corridor from tokens found at launch (fair: includes the ones that died); until there are
+    # enough of them, all tracked tokens, which lean towards survivors, flagged as preliminary.
+    use_cohort = len(cohort_hourly) >= COHORT_MIN
+    g = corridor(cohort_hourly if use_cohort else all_hourly)
+    if g:
+        g.update(basis="launch cohort" if use_cohort else "all tracked tokens", preliminary=not use_cohort)
+    corridors = {"hours": HOURS, "generated_at": t, "global": g, "metas": {}}
+
     metas_out = []
     for mid, members in by_meta.items():
         first = min((m["pair_created_at"] or m["first_seen"]) for m in members)
+        age_days = (t - first) / 86400
+        long_running = age_days > LONG_RUNNING_DAYS
         hourly = [m["hourly"] for m in members if m["hourly"]]
         c = corridor(hourly)
         if c:
+            c.update(basis="this meta", preliminary=len(hourly) < COHORT_MIN)
             corridors["metas"][mid] = c
 
-        # Daily meta volume: nightly records, backfilled from token series before recording began.
-        n_days = int((t - first) // 86400) + 1
-        series = [0.0] * n_days
-        for m in members:
-            c0 = m["pair_created_at"] or m["first_seen"]
-            off = int((c0 - first) // 86400)
-            src = m["daily"] or ([sum(m["hourly"][i:i + 24]) for i in range(0, len(m["hourly"]), 24)] if m["hourly"] else [])
-            for i, v in enumerate(src):
-                if 0 <= off + i < n_days:
-                    series[off + i] += v
-        for day, vol in daily_rec.get(mid, {}).items():
-            i = int((datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - (first - first % 86400)) // 86400)
-            if 0 <= i < n_days:
-                series[i] = max(series[i], vol)
-        stage, peak_day, lifespan = meta_stage(series)
-        top = max(series) if series and max(series) > 0 else 1
+        rec_days = sorted(daily_rec.get(mid, {}).items())
+        recorded = [v for _, v in rec_days]
 
-        aged7 = [m for m in members if (t - (m["pair_created_at"] or m["first_seen"])) >= 9 * 86400]
-        aged30 = [m for m in members if (t - (m["pair_created_at"] or m["first_seen"])) >= 33 * 86400]
-        alive = lambda lst, col, di: [m for m in lst if (m[col] if m[col] is not None else (m["daily"][di] if m["daily"] and len(m["daily"]) > di else 0)) >= ALIVE_USD]
-        leader = max(members, key=lambda m: (sum(m["hourly"]) if m["hourly"] else 0) + (m["vol24"] or 0))
-        lead_h = int(((leader["pair_created_at"] or leader["first_seen"]) - first) // 3600)
+        if long_running:
+            stage, peak_day, lifespan = "Long-running", None, None
+            wave = meta_wave(recorded)
+            chart = recorded[-120:]
+            chart_start = rec_days[-len(chart)][0] if chart else None
+            lead_h = None
+        else:
+            wave = None
+            n_days = int((t - first) // 86400) + 1
+            series = [0.0] * n_days
+            for m in members:
+                c0 = m["pair_created_at"] or m["first_seen"]
+                off = int((c0 - first) // 86400)
+                src = m["daily"] or ([sum(m["hourly"][i:i + 24]) for i in range(0, len(m["hourly"]), 24)] if m["hourly"] else [])
+                for i, v in enumerate(src):
+                    if 0 <= off + i < n_days:
+                        series[off + i] += v
+            for day, vol in rec_days:
+                i = int((datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - (first - first % 86400)) // 86400)
+                if 0 <= i < n_days:
+                    series[i] = max(series[i], vol)
+            stage, peak_day, lifespan = meta_stage(series)
+            chart, chart_start = series[:120], _day(first)
+            leader = max(members, key=lambda m: (sum(m["hourly"]) if m["hourly"] else 0) + (m["vol24"] or 0))
+            lead_h = int(((leader["pair_created_at"] or leader["first_seen"]) - first) // 3600)
+        top = max(chart) if chart and max(chart) > 0 else 1
 
+        def share_alive(col: str, day_i: int, min_age_d: int):
+            known, alive = 0, 0
+            for m in members:
+                if (t - (m["pair_created_at"] or m["first_seen"])) < min_age_d * 86400:
+                    continue
+                v = m[col] if m[col] is not None else (m["daily"][day_i] if m["daily"] and len(m["daily"]) > day_i else None)
+                if v is None:
+                    continue  # we never saw this token at that age: unknown, not dead
+                known += 1
+                alive += v >= ALIVE_USD
+            return (round(alive / known, 3), known) if known >= 5 else (None, known)
+
+        alive7, n7 = share_alive("vol24_d7", 7, 9)
+        alive30, n30 = share_alive("vol24_d30", 30, 33)
+        fresh = [m for m in members if (m["vol24_at"] or 0) > t - FRESH_S]
         metas_out.append({
             "id": mid,
             "name": names.get(mid, mid),
             **extra.get(mid, {"source": "auto", "description": None}),
             "terms": terms.get(mid, []),
             "stage": stage,
+            "wave": wave,
+            "long_running": long_running,
             "tokens": len(members),
             "first_token_at": first,
-            "age_days": round((t - first) / 86400, 1),
+            "age_days": round(age_days, 1),
             "peak_day": peak_day,
             "lifespan_days": lifespan,
-            "alive7": round(len(alive(aged7, "vol24_d7", 7)) / len(aged7), 3) if len(aged7) >= 5 else None,
-            "alive30": round(len(alive(aged30, "vol24_d30", 30)) / len(aged30), 3) if len(aged30) >= 5 else None,
+            "alive7": alive7, "alive7_n": n7,
+            "alive30": alive30, "alive30_n": n30,
             "lead_hours": lead_h,
             "conf_avg": round(float(np.mean([m["meta_conf"] or 0 for m in members])), 2),
             "confirmed_share": round(sum(1 for m in members if m["pinned"]) / len(members), 3),
             "token_peak_window": peak_window(hourly),
-            "daily": [round(v / top, 3) for v in series[:120]],
-            "vol24": round(sum(m["vol24"] or 0 for m in members if (t - (m["pair_created_at"] or m["first_seen"])) < 35 * 86400)),
+            "daily": [round(v / top, 3) for v in chart],
+            "daily_start": chart_start,
+            "daily_kind": "since tracking began" if long_running else "since the first token",
+            "recorded_days": len(recorded),
+            "vol24": round(sum(m["vol24"] or 0 for m in fresh)),
         })
 
-    finished = [m["peak_day"] for m in metas_out if m["stage"] in ("Cooling", "Dead") and m["peak_day"] is not None]
-    peaks_h = [int(np.argmax(s[:HOURS])) for s in all_hourly if max(s[:HOURS]) > 0]
-    order = {"Early": 0, "Peak": 1, "Cooling": 2, "Dead": 3}
-    metas_out.sort(key=lambda m: (order[m["stage"]], -m["vol24"], -m["tokens"]))
+    young_done = [m["peak_day"] for m in metas_out if m["stage"] in ("Cooling", "Dead") and m["peak_day"] is not None]
+    peaks_h = [int(np.argmax(s[:HOURS])) for s in (cohort_hourly if use_cohort else all_hourly) if max(s[:HOURS]) > 0]
+    order = {"Early": 0, "Peak": 1, "Long-running": 2, "Cooling": 3, "Dead": 4}
+    wave_order = {"Revival": 0, "Steady": 1, None: 2, "Fading": 3}
+    metas_out.sort(key=lambda m: (order[m["stage"]], wave_order.get(m["wave"], 2), -m["vol24"], -m["tokens"]))
     out = {
         "generated_at": t,
-        "peak_window": [int(np.percentile(finished, 25)), int(np.percentile(finished, 75))] if len(finished) >= 3 else None,
+        "peak_window": [int(np.percentile(young_done, 25)), int(np.percentile(young_done, 75))] if len(young_done) >= 3 else None,
         "token_peak_window": [int(np.percentile(peaks_h, 25)), int(np.percentile(peaks_h, 75))] if len(peaks_h) >= MIN_CORRIDOR_TOKENS else None,
         "tracked_tokens": len(toks),
         "metas": metas_out,
     }
     write_json(WEB_DATA / "metas.json", out)
     write_json(WEB_DATA / "corridors.json", corridors)
-    log.info("build: %s metas, %s tokens with history, %s meta corridors", len(metas_out), len(all_hourly), len(corridors["metas"]))
-    return {"metas": len(metas_out), "series": len(all_hourly)}
+    log.info("build: %s metas (%s long-running), %s tokens with history (%s launch cohort), %s meta corridors",
+             len(metas_out), sum(m["long_running"] for m in metas_out), len(all_hourly), len(cohort_hourly), len(corridors["metas"]))
+    return {"metas": len(metas_out), "series": len(all_hourly), "cohort": len(cohort_hourly)}

@@ -1,6 +1,6 @@
 # Meta Almanac
 
-Paste a memecoin contract and see where it sits in its cycle, compared with the history of similar tokens. An automatic archive of memecoin "metas" (narratives) that learns from every check, every vote and from what actually happened on-chain.
+Paste a Solana memecoin contract and see where it sits in its cycle, compared with the history of similar tokens. An automatic archive of memecoin "metas" (narratives) that learns from every check, every vote and from what actually happened on-chain.
 
 Runs entirely on free tiers: Cloudflare Pages + Workers + D1, and GitHub Actions.
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 
-from common import CHAINS, DEX, STATE_DIR, D1, Http, env_int, log, now, read_json, write_json
+from common import CHAINS, DEX, EVM_CHAINS, STATE_DIR, D1, Http, env_int, log, now, read_json, write_json
 
 MAX_METAS = env_int("DX_METAS_MAX", 40)
 MIN_LIQ = env_int("MIN_LIQUIDITY_USD", 10000)
@@ -43,7 +43,7 @@ def run(db: D1, http: Http) -> dict:
         best: dict[str, dict] = {}
         for p in pairs:
             a = (p.get("baseToken") or {}).get("address", "")
-            a = a.lower() if p["chainId"] == "base" else a
+            a = a.lower() if p["chainId"] in EVM_CHAINS else a
             if a and ((p.get("liquidity") or {}).get("usd") or 0) >= ((best.get(a, {}).get("liquidity") or {}).get("usd") or 0):
                 best[a] = p
         for a, p in best.items():
@@ -54,11 +54,11 @@ def run(db: D1, http: Http) -> dict:
                          (p.get("baseToken") or {}).get("symbol"), links or None,
                          int((p.get("pairCreatedAt") or 0) / 1000) or None, t, "dexscreener",
                          (p.get("liquidity") or {}).get("usd"), p.get("marketCap") or p.get("fdv"),
-                         (p.get("volume") or {}).get("h24"), mid, 1.0, "dexscreener", 1))
+                         (p.get("volume") or {}).get("h24"), t, mid, 1.0, "dexscreener", 1))
     db.insert_many(
         "tokens",
         ["address", "chain", "pair_address", "name", "symbol", "links", "pair_created_at", "first_seen", "source",
-         "liquidity_usd", "market_cap", "vol24", "meta_id", "meta_conf", "meta_source", "pinned"],
+         "liquidity_usd", "market_cap", "vol24", "vol24_at", "meta_id", "meta_conf", "meta_source", "pinned"],
         rows,
         """ON CONFLICT(address) DO UPDATE SET
              pair_address = COALESCE(tokens.pair_address, excluded.pair_address),
@@ -69,6 +69,7 @@ def run(db: D1, http: Http) -> dict:
              liquidity_usd = excluded.liquidity_usd,
              market_cap = excluded.market_cap,
              vol24 = excluded.vol24,
+             vol24_at = excluded.vol24_at,
              meta_id = CASE WHEN tokens.meta_source = 'votes' THEN tokens.meta_id ELSE excluded.meta_id END,
              meta_conf = CASE WHEN tokens.meta_source = 'votes' THEN tokens.meta_conf ELSE excluded.meta_conf END,
              meta_source = CASE WHEN tokens.meta_source = 'votes' THEN tokens.meta_source ELSE excluded.meta_source END,

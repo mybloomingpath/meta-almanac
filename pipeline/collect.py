@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from common import CHAINS, DEX, GT, D1, Http, env_int, log, now
+from common import CHAINS, DEX, EVM_CHAINS, GT, D1, Http, env_int, log, now
 from features import SERIES_HOURS
 
 MIN_LIQ = env_int("MIN_LIQUIDITY_USD", 10000)
@@ -35,7 +35,7 @@ def discover(db: D1, http: Http) -> int:
                     addr = tok.get("address") or rel.split("_", 1)[-1]
                     if not addr:
                         continue
-                    if chain == "base":
+                    if chain in EVM_CHAINS:
                         addr = addr.lower()
                     created = a.get("pool_created_at")
                     created_ts = _iso_ts(created) if created else None
@@ -57,16 +57,20 @@ def refresh(db: D1, http: Http) -> int:
     best pair, name, links, liquidity, market cap, 24h volume; records d7/d30 volume."""
     t = now()
     toks = db.select_all(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30 FROM tokens "
-        "WHERE COALESCE(pair_created_at, first_seen) > ? ORDER BY address", [t - 35 * 86400])
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id FROM tokens "
+        "WHERE excluded = 0 AND COALESCE(pair_created_at, first_seen) > ? ORDER BY address", [t - 35 * 86400])
+    # Tokens in a meta, whatever their age: the meta's nightly volume (its "wave") is built from them.
+    toks += db.select_all(
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id FROM tokens "
+        "WHERE excluded = 0 AND meta_id IS NOT NULL ORDER BY address")
     toks += db.query(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30 FROM tokens "
-        "WHERE vol24_d30 IS NULL AND COALESCE(pair_created_at, first_seen) BETWEEN ? AND ? LIMIT 3000",
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id FROM tokens "
+        "WHERE excluded = 0 AND vol24_d30 IS NULL AND COALESCE(pair_created_at, first_seen) BETWEEN ? AND ? LIMIT 3000",
         [t - 33 * 86400, t - 29 * 86400])
-    # Young tokens every night; 10-35 day olds every third night (keeps D1 writes low).
+    # Young tokens and meta members every night; other 10-35 day olds every third night (keeps D1 writes low).
     day = t // 86400
     toks = [r for r in toks
-            if (t - (r["pair_created_at"] or r["first_seen"])) < 10 * 86400
+            if r["meta_id"] or (t - (r["pair_created_at"] or r["first_seen"])) < 10 * 86400
             or r["vol24_d30"] is None and (t - (r["pair_created_at"] or r["first_seen"])) >= 29 * 86400
             or (sum(map(ord, r["address"])) + day) % 3 == 0]
     by_chain: dict[str, list[dict]] = {}
@@ -84,7 +88,7 @@ def refresh(db: D1, http: Http) -> int:
                 if p.get("chainId") != chain:
                     continue
                 a = (p.get("baseToken") or {}).get("address", "")
-                a = a.lower() if chain == "base" else a
+                a = a.lower() if chain in EVM_CHAINS else a
                 if a and ((p.get("liquidity") or {}).get("usd") or 0) >= ((best.get(a, {}).get("liquidity") or {}).get("usd") or 0):
                     best[a] = p
             for r in batch:
@@ -99,9 +103,9 @@ def refresh(db: D1, http: Http) -> int:
                 info = p.get("info") or {}
                 links = " ".join([w.get("url", "") for w in info.get("websites") or []] + [s.get("handle") or s.get("url", "") for s in info.get("socials") or []]).strip()
                 updates.append((r["address"], p.get("pairAddress"), (p.get("baseToken") or {}).get("name"), (p.get("baseToken") or {}).get("symbol"),
-                                links or None, created, float((p.get("liquidity") or {}).get("usd") or 0), p.get("marketCap") or p.get("fdv"), vol24, d7, d30, t))
+                                links or None, created, float((p.get("liquidity") or {}).get("usd") or 0), p.get("marketCap") or p.get("fdv"), vol24, d7, d30, t, t))
     db.update_many("tokens", "address",
-                   ["pair_address", "name", "symbol", "links", "pair_created_at", "liquidity_usd", "market_cap", "vol24", "vol24_d7", "vol24_d30", "enriched_at"],
+                   ["pair_address", "name", "symbol", "links", "pair_created_at", "liquidity_usd", "market_cap", "vol24", "vol24_d7", "vol24_d30", "enriched_at", "vol24_at"],
                    updates)
     log.info("refresh: updated %s of %s tokens", len(updates), len(toks))
     return len(updates)

@@ -55,7 +55,7 @@ const ctx = { waitUntil: (p) => p };
 const req = (path, init = {}, ip = '1.1.1.1') => new Request('https://api.test' + path, { ...init, headers: { 'cf-connecting-ip': ip, ...(init.headers || {}) } });
 
 test('lib basics', () => {
-  assert.equal(detectChain('0x' + 'a'.repeat(40)), 'base');
+  assert.equal(detectChain('0x' + 'a'.repeat(40)), 'evm');
   assert.equal(detectChain(SOL), 'solana');
   assert.equal(detectChain('hello'), null);
   assert.deepEqual(tokenize('AgentX $AGENT on Solana'), ['agent', 'agent']);
@@ -210,4 +210,39 @@ test('429 from the provider: browser sends candles, server computes the result',
   assert.equal(r.stage.key, 'post_peak');
   await new Promise((x) => setTimeout(x, 10));
   assert.equal(e.DB.raw.prepare('SELECT COUNT(*) n FROM checks').get().n, 1); // POST is not counted twice
+});
+
+test('long-running meta and preliminary corridor are passed to the site', async () => {
+  mockFetch();
+  const saved = JSON.parse(JSON.stringify(siteData));
+  siteData.metas.metas[0] = { id: 'm-ai', name: 'AI agents', stage: 'Long-running', wave: 'Revival', long_running: true, age_days: 400, first_token_at: NOW - 400 * 86400, source: 'dexscreener' };
+  siteData.corridors.global.preliminary = true;
+  siteData.corridors.global.basis = 'all tracked tokens';
+  const e = { ...env(), SITE_URL: 'https://site2.test' };
+  const r = await (await worker.fetch(req(`/api/check?address=${SOL}`, {}, '7.7.7.7'), e, ctx)).json();
+  Object.assign(siteData, saved);
+  assert.equal(r.meta.longRunning, true);
+  assert.equal(r.meta.wave, 'Revival');
+  assert.equal(r.meta.curated, true);
+  assert.equal(r.corridor.preliminary, true);
+});
+
+test('0x tokens are not analysed; the visitor is told which chain the token is on', async () => {
+  mockFetch();
+  const old = globalThis.fetch;
+  const EVM = '0x' + 'AbC'.repeat(13) + 'd';
+  const seen = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    seen.push(u);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('/latest/dex/tokens/')) return ok({ pairs: [{ chainId: 'base' }, { chainId: 'ethereum' }] });
+    return old(url);
+  };
+  const res = await worker.fetch(req(`/api/check?address=${EVM}`), env(), ctx);
+  const body = await res.json();
+  assert.equal(res.status, 404);
+  assert.match(body.error, /base, ethereum/);
+  assert.match(body.error, /Solana tokens for now/);
+  assert.ok(!seen.some((u) => u.includes('/tokens/v1/')));
 });

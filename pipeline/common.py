@@ -20,7 +20,8 @@ STATE_DIR = ROOT / "pipeline" / "state"
 
 DEX = "https://api.dexscreener.com"
 GT = "https://api.geckoterminal.com/api/v2"
-CHAINS = ("solana", "base")
+CHAINS = ("solana",)  # chains in the archive; DexScreener and GeckoTerminal use the same ids
+EVM_CHAINS: tuple[str, ...] = ()  # add e.g. "bsc" here (and to CHAINS) to archive an EVM chain
 
 log = logging.getLogger("almanac")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -103,6 +104,21 @@ class D1:
             self.url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/d1/database/{dbid}/query"
             self.s = requests.Session()
             self.s.headers["authorization"] = f"Bearer {os.environ['CF_API_TOKEN']}"
+
+    # Columns added after the first release. Older databases get them on the next nightly run.
+    MIGRATIONS = [
+        "ALTER TABLE tokens ADD COLUMN vol24_at INTEGER",
+        "ALTER TABLE tokens ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0",
+    ]
+
+    def migrate(self) -> None:
+        for sql in self.MIGRATIONS:
+            try:
+                self.query(sql)
+                log.info("migrate: %s", sql)
+            except Exception as e:  # "duplicate column" = already there
+                if "duplicate column" not in str(e).lower():
+                    log.warning("migrate: %s -> %s", sql, e)
 
     def query(self, sql: str, params: list | tuple = ()) -> list[dict]:
         params = list(params)

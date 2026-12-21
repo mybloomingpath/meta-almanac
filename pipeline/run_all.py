@@ -14,6 +14,7 @@ from common import D1, Http, log, write_json, WEB_DATA, now
 
 def main(steps: list[str]) -> int:
     db, http = D1(), Http()
+    db.migrate()
     plan = [
         ("discover", lambda: collect.discover(db, http)),
         ("dxmetas", lambda: dxmetas.run(db, http)),

@@ -3,7 +3,7 @@
 
 CREATE TABLE IF NOT EXISTS tokens (
   address        TEXT PRIMARY KEY,          -- token contract address
-  chain          TEXT NOT NULL,             -- 'solana' | 'base'
+  chain          TEXT NOT NULL,             -- 'solana' (other chains can be added later)
   pair_address   TEXT,                      -- most liquid pool
   name           TEXT,
   symbol         TEXT,
@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS tokens (
   pinned         INTEGER NOT NULL DEFAULT 0, -- 1 = confirmed by votes, never auto-reassigned
   rejected_meta  TEXT,                      -- meta visitors said is wrong; never auto-assigned again
   vol24_d7       REAL,                      -- 24h volume recorded when the token was ~7 days old
-  vol24_d30      REAL                       -- same at ~30 days
+  vol24_d30      REAL,                      -- same at ~30 days
+  vol24_at       INTEGER,                   -- when vol24 was last refreshed by the pipeline
+  excluded       INTEGER NOT NULL DEFAULT 0 -- 1 = not a memecoin (tokenized stock, stablecoin, wrapped asset)
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_meta ON tokens(meta_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_symbol ON tokens(symbol COLLATE NOCASE);

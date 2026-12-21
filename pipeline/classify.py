@@ -16,7 +16,7 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from common import STATE_DIR, WEB_DATA, D1, env_int, log, now, read_json, write_json
+from common import CHAINS, STATE_DIR, WEB_DATA, D1, env_int, log, now, read_json, write_json
 
 EMBEDDER = os.environ.get("EMBEDDER", "minilm")
 ASSIGN_T = {"minilm": 0.55, "hashing": 0.40}
@@ -25,12 +25,47 @@ MIN_META_TOKENS = env_int("MIN_META_TOKENS", 5)
 MIN_META_LIQ = env_int("MIN_META_LIQUIDITY_USD", 50000)
 VOTES_MIN = 3
 
-STOP = set("the of on and to in is it by for coin token sol solana base com www https http x twitter telegram t me io fun pump meme official ca app org net xyz".split())
+STOP = set((
+    "the of on and to in is it by for coin token sol solana base com www https http x twitter telegram t me io fun pump meme "
+    "official ca app org net xyz a an as at be or are was were will has have had not no all any its this that these those "
+    "with from into onto our we you your they their them he she his her who what when where why how just only also more most "
+    "new first one two world community driven project launched launch memecoin memecoins coins tokens holders holder buy sell "
+    "join chain crypto web3 dex lp liquidity locked burned renounced supply tax ever every best real true like get got go "
+    "can do does did so very much many make made let us here there now today day time"
+).split())
+
+# Not memecoins: tokenized stocks, stablecoins, wrapped and staked assets.
+NON_MEME_TEXT = re.compile(
+    r"\b(xstocks?|tokeni[sz]ed (stock|share|equity|asset|gold)|tracker certificate|stablecoin|pegged to|redeemable|"
+    r"wrapped (sol|eth|btc|bitcoin|ether)|liquid stak|staked (sol|eth)|backed by (u\.?s\.? )?treasur|underlying (share|stock|asset))\b", re.I)
+NON_MEME_SYMBOLS = {"USDC", "USDT", "USDS", "USDE", "PYUSD", "EURC", "DAI", "SOL", "WSOL", "WETH", "WBTC", "CBBTC", "JITOSOL",
+                    "MSOL", "BSOL", "JUPSOL", "INF", "JLP", "USD1", "FDUSD", "TUSD", "USDG", "XAUT", "PAXG"}
+
+
+def is_non_meme(r: dict) -> bool:
+    sym = (r.get("symbol") or "").upper().strip()
+    if sym in NON_MEME_SYMBOLS:
+        return True
+    return bool(NON_MEME_TEXT.search(" ".join(str(r.get(k) or "") for k in ("name", "description"))))
+
+
+def exclude_non_memes(db: D1) -> int:
+    rows = db.select_all("SELECT address, chain, name, symbol, description FROM tokens WHERE excluded = 0 ORDER BY address")
+    bad = [r["address"] for r in rows if is_non_meme(r) or r["chain"] not in CHAINS]  # also chains no longer tracked
+    db.update_many("tokens", "address", ["excluded", "meta_id", "meta_conf", "meta_source", "pinned"],
+                   [(a, 1, None, None, "excluded", 0) for a in bad])
+    if bad:
+        log.info("classify: excluded %s non-meme tokens", len(bad))
+    return len(bad)
 
 
 def words(text: str) -> list[str]:
     text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text or "").lower()
     return [w for w in re.split(r"[^a-z0-9]+", text) if len(w) >= 2 and w not in STOP]
+
+
+def name_words(r: dict) -> list[str]:
+    return words(f"{r.get('name') or ''} {r.get('symbol') or ''}")
 
 
 def token_text(r: dict) -> str:
@@ -90,10 +125,11 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
     t_now = now()
     state = read_json(STATE_DIR / "metas.json", {"embedder": kind, "metas": {}})
 
+    n_excluded = exclude_non_memes(db)
     rows = db.select_all(
         "SELECT address, name, symbol, description, links, pair_created_at, first_seen, liquidity_usd, "
         "meta_id, meta_conf, meta_source, pinned, rejected_meta FROM tokens "
-        "WHERE name IS NOT NULL AND COALESCE(pair_created_at, first_seen) > ? ORDER BY address", [t_now - 90 * 86400])
+        "WHERE name IS NOT NULL AND excluded = 0 AND COALESCE(pair_created_at, first_seen) > ? ORDER BY address", [t_now - 90 * 86400])
     tokens = {r["address"]: {**r, "_dirty": False} for r in rows}
     addrs = list(tokens)
     if not addrs:
@@ -227,7 +263,10 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
         keywords[m] = {w: round(1.5 * s / mx, 3) for w, s in top if s / mx >= 0.15}
         metas[m]["terms"] = [w for w, _ in top[:6]]
         if not metas[m].get("named"):
-            metas[m]["name"] = " · ".join(w.upper() if len(w) <= 3 else w.capitalize() for w, _ in top[:3])
+            # Name auto-metas from what the tokens are called, not from description boilerplate.
+            nw = Counter(w for a in members_by[m] for w in set(name_words(tokens[a])))
+            picks = [w for w, c in nw.most_common(6) if c >= 2][:2] or [w for w, _ in top[:2]]
+            metas[m]["name"] = " · ".join(w.upper() if len(w) <= 3 else w.capitalize() for w in picks)
 
     # 5) persist
     dirty = [t for t in tokens.values() if t["_dirty"]]
@@ -235,6 +274,6 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
                    [(t["address"], t["meta_id"], t["meta_conf"], t["meta_source"], t["pinned"], t["rejected_meta"]) for t in dirty])
     write_json(STATE_DIR / "metas.json", state | {"metas": metas, "updated_at": t_now})
     write_json(WEB_DATA / "keywords.json", {"threshold": 0.5, "metas": keywords})
-    out = {"tokens": len(tokens), "metas": len(metas), "new_metas": created, "merged": merged, "vote_changes": n_votes, "updated_tokens": len(dirty)}
+    out = {"tokens": len(tokens), "excluded": n_excluded, "metas": len(metas), "new_metas": created, "merged": merged, "vote_changes": n_votes, "updated_tokens": len(dirty)}
     log.info("classify: %s", out)
     return out

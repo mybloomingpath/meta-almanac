@@ -5,18 +5,19 @@ export const HOURS = 72;
 const SOL_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const EVM_RE = /^0x[0-9a-fA-F]{40}$/;
 
-// Which chain a contract address belongs to. EVM addresses are assumed to be Base.
+// Which chain a contract address belongs to. The archive covers Solana; 0x addresses are
+// recognised only to tell the visitor which chain the token is on.
 export function detectChain(address) {
   if (typeof address !== 'string') return null;
   const a = address.trim();
-  if (EVM_RE.test(a)) return 'base';
+  if (EVM_RE.test(a)) return 'evm';
   if (SOL_RE.test(a)) return 'solana';
   return null;
 }
 
 export function normalizeAddress(address, chain) {
   const a = address.trim();
-  return chain === 'base' ? a.toLowerCase() : a;
+  return chain === 'evm' ? a.toLowerCase() : a;
 }
 
 // Lowercase words of 2+ letters/digits; splits camelCase and $TICKER forms.
@@ -205,9 +206,14 @@ export function buildResult({ address, chain, pair, launch, candles, nowSec, dat
     liquidityUsd: (pair.liquidity && pair.liquidity.usd) || null,
     vol24: (pair.volume && pair.volume.h24) || null,
     series: vol.map(log1p10),
-    corridor: corridor ? { p25: corridor.p25, p50: corridor.p50, p75: corridor.p75, n: corridor.n || null, scope: meta && corridors.metas && corridors.metas[meta.id] ? 'meta' : 'all tokens' } : null,
+    corridor: corridor ? {
+      p25: corridor.p25, p50: corridor.p50, p75: corridor.p75, n: corridor.n || null,
+      scope: meta && corridors.metas && corridors.metas[meta.id] ? 'meta' : 'all tokens',
+      basis: corridor.basis || null, preliminary: !!corridor.preliminary,
+    } : null,
     meta: meta ? {
       id: meta.id, name: meta.name, stage: meta.stage, ageDays: meta.age_days,
+      longRunning: !!meta.long_running, wave: meta.wave || null, firstTokenAt: meta.first_token_at || null, curated: meta.source === 'dexscreener',
       peakWindowDays: data.metas.peak_window || null,
       tokenPeakWindowH: meta.token_peak_window || (data.metas.token_peak_window || null),
       conf: metaConf, source: metaSource,

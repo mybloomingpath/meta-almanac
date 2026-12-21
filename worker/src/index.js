@@ -39,8 +39,19 @@ async function check(request, url, env, ctx) {
   }
   const raw = String((body ? body.address : url.searchParams.get('address')) || '').trim();
   const chain = detectChain(raw);
-  if (!chain) return json({ error: 'That does not look like a Solana or Base contract address.' }, 400);
+  if (!chain) return json({ error: 'That does not look like a Solana contract address.' }, 400);
   const address = normalizeAddress(raw, chain);
+  if (chain === 'evm') {
+    // Not in the archive: say where the token trades instead of a bare "not found".
+    let chains = [];
+    try {
+      const any = await getJson(`${DEX}/latest/dex/tokens/${address}`);
+      chains = [...new Set(((any && any.pairs) || []).map((p) => p.chainId))];
+    } catch (e) { /* ignore */ }
+    return json({ error: chains.length
+      ? `This token trades on ${chains.join(', ')}. Meta Almanac analyses Solana tokens for now.`
+      : 'Meta Almanac analyses Solana tokens for now. Paste a Solana contract address.' }, 404);
+  }
   const now = nowSec();
   const ipHash = await hashIp(request, env);
 
@@ -145,7 +156,7 @@ async function vote(request, env) {
   let body;
   try { body = await request.json(); } catch { return json({ error: 'Bad request' }, 400); }
   const chain = detectChain(body.address || '');
-  if (!chain) return json({ error: 'Bad address' }, 400);
+  if (chain !== 'solana') return json({ error: 'Bad address' }, 400);
   const address = normalizeAddress(body.address, chain);
   const correct = body.correct ? 1 : 0;
 
@@ -219,12 +230,12 @@ function cleanCandles(list) {
 
 let dataMemo = null;
 async function loadData(env) {
-  if (dataMemo && Date.now() - dataMemo.at < 10 * 60 * 1000) return dataMemo.data;
   const base = (env.SITE_URL || '').replace(/\/$/, '');
+  if (dataMemo && dataMemo.base === base && Date.now() - dataMemo.at < 10 * 60 * 1000) return dataMemo.data;
   const names = ['metas', 'corridors', 'keywords', 'model'];
   const parts = await Promise.all(names.map((n) => getJson(`${base}/data/${n}.json`, {}, 600).catch(() => null)));
   const data = Object.fromEntries(names.map((n, i) => [n, parts[i]]));
-  dataMemo = { at: Date.now(), data };
+  dataMemo = { at: Date.now(), base, data };
   return data;
 }
 
