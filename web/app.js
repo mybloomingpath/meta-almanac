@@ -150,7 +150,7 @@
       badge(stage.label || '—', stage.key),
       h('span', { class: 'muted small' }, m ? `meta: ${m.name} · ${m.source}${m.conf ? ` · ${pct(m.conf)} match` : ''}` : 'meta: not matched yet')));
     frag.append(h('div', { class: 'grid g4' },
-      tile('Token age', hours(r.ageH)), tile('Market cap', usd(r.marketCap)), tile('Liquidity', usd(r.liquidityUsd)), tile('24h volume', usd(r.vol24))));
+      tile('Age (first pool)', hours(r.ageH)), tile('Market cap', usd(r.marketCap)), tile('Liquidity', usd(r.liquidityUsd)), tile('24h volume', usd(r.vol24))));
 
     const clocks = h('div', { class: 'grid g2' });
     if (m && m.ageDays != null) {
@@ -159,7 +159,8 @@
       clocks.append(clock(`Meta clock · ${m.name}`, `day ${Math.floor(m.ageDays)}`, m.ageDays, max, win, 'day 0', `day ${max}`, win ? `typical peak: day ${win[0]}–${win[1]}` : 'peak window: not enough history yet'));
     }
     const tw = m && m.tokenPeakWindowH;
-    clocks.append(clock('Token clock', hours(r.ageH), Math.min(r.ageH, 72), 72, tw, '0 h', '72 h', tw ? `typical peak: ${tw[0]}–${tw[1]} h` : 'peak window: not enough history yet'));
+    const midTok = r.ageH >= 72 ? 'past the 72 h launch window' : tw ? `typical peak: ${tw[0]}–${tw[1]} h` : 'peak window: not enough history yet';
+    clocks.append(clock('Token clock', hours(r.ageH), Math.min(r.ageH, 72), 72, tw, '0 h', '72 h', midTok));
     frag.append(clocks);
 
     const c = r.corridor;
