@@ -14,7 +14,7 @@ export default {
     if (request.method === 'OPTIONS') return cors(new Response(null, { status: 204 }), env);
     try {
       let res;
-      if (url.pathname === '/api/check' && request.method === 'GET') res = await check(request, url, env, ctx);
+      if (url.pathname === '/api/check' && (request.method === 'GET' || request.method === 'POST')) res = await check(request, url, env, ctx);
       else if (url.pathname === '/api/vote' && request.method === 'POST') res = await vote(request, env);
       else if (url.pathname === '/api/trending' && request.method === 'GET') res = await trending(env);
       else if (url.pathname === '/api/ticker' && request.method === 'GET') res = await ticker(url, env);
@@ -23,14 +23,21 @@ export default {
       return cors(res, env);
     } catch (err) {
       console.error(err);
-      return cors(json({ error: 'Something went wrong. Try again in a minute.' }, 500), env);
+      return cors(json({ error: `Something went wrong (${String(err && err.message || err).slice(0, 160)}). Try again in a minute.` }, 500), env);
     }
   },
 };
 
 // ---------- /api/check ----------
+// GET /api/check?address=...            -> full check (server fetches volume history)
+// POST /api/check {address, candles}     -> same, with history the visitor's browser fetched
+//   (used when GeckoTerminal rate-limits Cloudflare's shared servers)
 async function check(request, url, env, ctx) {
-  const raw = (url.searchParams.get('address') || '').trim();
+  let body = null;
+  if (request.method === 'POST') {
+    try { body = await request.json(); } catch { return json({ error: 'Bad request' }, 400); }
+  }
+  const raw = String((body ? body.address : url.searchParams.get('address')) || '').trim();
   const chain = detectChain(raw);
   if (!chain) return json({ error: 'That does not look like a Solana or Base contract address.' }, 400);
   const address = normalizeAddress(raw, chain);
@@ -43,13 +50,19 @@ async function check(request, url, env, ctx) {
 
   const cacheKey = new Request(`https://cache.meta-almanac/check/${chain}/${address}`);
   const cache = caches.default;
-  const cached = await cache.match(cacheKey);
+  const cached = body ? null : await cache.match(cacheKey);
   if (cached) {
     ctx.waitUntil(logCheck(env, address, chain, ipHash, now, null));
     return new Response(cached.body, cached);
   }
 
-  const dex = await getJson(`${DEX}/tokens/v1/${chain}/${address}`);
+  let dex;
+  try {
+    dex = await getJson(`${DEX}/tokens/v1/${chain}/${address}`);
+  } catch (e) {
+    console.log('dexscreener failed', e.message);
+    return json({ error: `DexScreener did not answer (${e.status || 'network error'}). Try again in a minute.` }, 502);
+  }
   const pair = pickPair(dex, chain);
   if (!pair) return json({ error: 'No trading pair found for this token on DexScreener yet.' }, 404);
 
@@ -57,14 +70,19 @@ async function check(request, url, env, ctx) {
   const launch = pickLaunchPair(dex, chain, pair);
   const createdAt = launch.pairCreatedAt ? Math.floor(launch.pairCreatedAt / 1000) : null;
   const before = createdAt && now - createdAt > HOURS * 3600 ? `&before_timestamp=${createdAt + (HOURS + 1) * 3600}` : '';
+  const candlesUrl = `${GT}/networks/${chain}/pools/${launch.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`;
   let candles = [];
   let candlesNote = null;
-  try {
-    const gt = await getJson(`${GT}/networks/${chain}/pools/${launch.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`, { accept: 'application/json' });
-    candles = (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
-  } catch (e) {
-    console.log('geckoterminal failed', e.message);
-    candlesNote = `Volume history is temporarily unavailable (data provider: ${e.status || 'error'}). Try again in a minute.`;
+  if (body) {
+    candles = cleanCandles(body.candles);
+  } else {
+    try {
+      const gt = await getJson(candlesUrl, { accept: 'application/json' });
+      candles = (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
+    } catch (e) {
+      console.log('geckoterminal failed', e.message);
+      candlesNote = `Volume history is temporarily unavailable (data provider: ${e.status || 'error'}). Try again in a minute.`;
+    }
   }
 
   const [data, stored] = await Promise.all([
@@ -73,10 +91,11 @@ async function check(request, url, env, ctx) {
   ]);
   const result = buildResult({ address, chain, pair, launch, candles, nowSec: now, data, stored });
   result.note = candlesNote;
+  if (candlesNote) result.candlesUrl = candlesUrl; // the browser can fetch it with its own limit
 
-  ctx.waitUntil(logCheck(env, address, chain, ipHash, now, pair));
+  if (!body) ctx.waitUntil(logCheck(env, address, chain, ipHash, now, pair));
   const res = json(result);
-  if (!candlesNote) {
+  if (!candlesNote && !body) {
     const toCache = res.clone();
     toCache.headers.set('Cache-Control', `public, max-age=${CHECK_CACHE_S}`);
     ctx.waitUntil(cache.put(cacheKey, toCache));
@@ -182,6 +201,15 @@ async function ticker(url, env) {
 }
 
 // ---------- helpers ----------
+// Candles sent by a browser: at most 200 rows of 6 finite numbers.
+function cleanCandles(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 200)
+    .filter((c) => Array.isArray(c) && c.length >= 6)
+    .map((c) => c.slice(0, 6).map(Number))
+    .filter((c) => c.every((x) => Number.isFinite(x)) && c[5] >= 0);
+}
+
 let dataMemo = null;
 async function loadData(env) {
   if (dataMemo && Date.now() - dataMemo.at < 10 * 60 * 1000) return dataMemo.data;
