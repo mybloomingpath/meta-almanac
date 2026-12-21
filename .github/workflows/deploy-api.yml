@@ -76,4 +76,4 @@ jobs:
           git config user.name "meta-almanac-bot"
           git config user.email "bot@users.noreply.github.com"
           git add web/config.js
-          git diff --cached --quiet || (git commit -m "Set API address" && git push)
+          git commit -m "Set API address" && git pull --rebase && git push
