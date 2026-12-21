@@ -67,10 +67,17 @@ async function check(request, url, env, ctx) {
   if (!pair) return json({ error: 'No trading pair found for this token on DexScreener yet.' }, 404);
 
   // Always the token's FIRST 72 hours (from its earliest pool), so it lines up with the corridor.
+  // The free GeckoTerminal API only has the last 180 days, so:
+  //   live   (< 72 h old)   -> the token's hours so far
+  //   launch (< 175 days)   -> its first 72 hours, comparable with the corridor
+  //   recent (older)        -> the last 72 hours of trading
   const launch = pickLaunchPair(dex, chain, pair);
   const createdAt = launch.pairCreatedAt ? Math.floor(launch.pairCreatedAt / 1000) : null;
-  const before = createdAt && now - createdAt > HOURS * 3600 ? `&before_timestamp=${createdAt + (HOURS + 1) * 3600}` : '';
-  const candlesUrl = `${GT}/networks/${chain}/pools/${launch.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`;
+  const ageS = createdAt ? now - createdAt : 0;
+  const window = ageS < HOURS * 3600 ? 'live' : ageS < 175 * 86400 ? 'launch' : 'recent';
+  const histPair = window === 'recent' ? pair : launch;
+  const before = window === 'launch' ? `&before_timestamp=${createdAt + (HOURS + 1) * 3600}` : '';
+  const candlesUrl = `${GT}/networks/${chain}/pools/${histPair.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`;
   let candles = [];
   let candlesNote = null;
   if (body) {
@@ -89,7 +96,7 @@ async function check(request, url, env, ctx) {
     loadData(env),
     env.DB.prepare('SELECT meta_id, meta_conf, pinned FROM tokens WHERE address = ?').bind(address).first(),
   ]);
-  const result = buildResult({ address, chain, pair, launch, candles, nowSec: now, data, stored });
+  const result = buildResult({ address, chain, pair, launch, candles, nowSec: now, data, stored, window });
   result.note = candlesNote;
   if (candlesNote) result.candlesUrl = candlesUrl; // the browser can fetch it with its own limit
 

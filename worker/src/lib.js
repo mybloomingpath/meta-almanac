@@ -61,6 +61,17 @@ export function hourlySeries(candles, createdAt, nowSec) {
   return { vol, close, ageH };
 }
 
+// The last 72 hours of trading, oldest first (index 71 = the current hour).
+export function recentSeries(candles, nowSec) {
+  const vol = new Array(HOURS).fill(0);
+  const top = Math.floor(nowSec / 3600);
+  for (const c of candles || []) {
+    const i = HOURS - 1 - (top - Math.floor(Number(c[0]) / 3600));
+    if (i >= 0 && i < HOURS) vol[i] += Number(c[5]) || 0;
+  }
+  return vol;
+}
+
 const log1p10 = (x) => Math.log10(1 + Math.max(0, x));
 
 // Features for the stage model. Must match pipeline/features.py exactly.
@@ -141,12 +152,14 @@ export function linksText(pair) {
 }
 
 // Builds the full check result the frontend renders.
-export function buildResult({ address, chain, pair, launch, candles, nowSec, data, stored }) {
+export function buildResult({ address, chain, pair, launch, candles, nowSec, data, stored, window = 'live' }) {
   const metas = (data.metas && data.metas.metas) || [];
   const byId = Object.fromEntries(metas.map((m) => [m.id, m]));
   launch = launch || pair;
   const createdAt = Math.floor((launch.pairCreatedAt || nowSec * 1000) / 1000);
-  const { vol, ageH } = hourlySeries(candles, createdAt, nowSec);
+  const hs = hourlySeries(candles, createdAt, nowSec);
+  const ageH = hs.ageH;
+  const vol = window === 'recent' ? recentSeries(candles, nowSec) : hs.vol;
 
   // Meta: the nightly embedding model's answer wins; otherwise keywords now.
   let meta = null, metaConf = null, metaSource = null;
@@ -165,7 +178,7 @@ export function buildResult({ address, chain, pair, launch, candles, nowSec, dat
   }
 
   const corridors = data.corridors || {};
-  const corridor = (meta && corridors.metas && corridors.metas[meta.id]) || corridors.global || null;
+  const corridor = window === 'recent' ? null : (meta && corridors.metas && corridors.metas[meta.id]) || corridors.global || null;
   const f = stageFeatures(vol, ageH, meta ? meta.age_days : null);
   const hasData = vol.some((v) => v > 0);
   let stage;
@@ -185,6 +198,7 @@ export function buildResult({ address, chain, pair, launch, candles, nowSec, dat
     imageUrl: pair.info && pair.info.imageUrl,
     url: pair.url,
     ageH,
+    window,
     launchPair: launch.pairAddress,
     launchDex: launch.dexId || null,
     marketCap: pair.marketCap || pair.fdv || null,
