@@ -48,7 +48,7 @@ export function classifyByKeywords(words, keywords, threshold = 0.5) {
 // candles: [[ts, o, h, l, c, v], ...] in any order; createdAt in unix seconds.
 export function hourlySeries(candles, createdAt, nowSec) {
   const ageH = Math.max(0, Math.floor((nowSec - createdAt) / 3600));
-  const n = Math.min(HOURS, ageH + 1);
+  const n = Math.min(HOURS, ageH + 1); // the first 72 hours at most
   const vol = new Array(n).fill(0);
   const close = new Array(n).fill(null);
   for (const c of candles || []) {
@@ -126,6 +126,13 @@ export function pickPair(pairs, chain) {
   return list[0] || null;
 }
 
+// The earliest pool we know of = the token's launch (age and launch chart come from it).
+export function pickLaunchPair(pairs, chain, fallback) {
+  const list = (Array.isArray(pairs) ? pairs : []).filter((p) => p && p.chainId === chain && p.pairCreatedAt);
+  list.sort((a, b) => a.pairCreatedAt - b.pairCreatedAt);
+  return list[0] || fallback;
+}
+
 export function linksText(pair) {
   const info = (pair && pair.info) || {};
   const sites = (info.websites || []).map((w) => w.url || '').join(' ');
@@ -134,10 +141,11 @@ export function linksText(pair) {
 }
 
 // Builds the full check result the frontend renders.
-export function buildResult({ address, chain, pair, candles, nowSec, data, stored }) {
+export function buildResult({ address, chain, pair, launch, candles, nowSec, data, stored }) {
   const metas = (data.metas && data.metas.metas) || [];
   const byId = Object.fromEntries(metas.map((m) => [m.id, m]));
-  const createdAt = Math.floor((pair.pairCreatedAt || nowSec * 1000) / 1000);
+  launch = launch || pair;
+  const createdAt = Math.floor((launch.pairCreatedAt || nowSec * 1000) / 1000);
   const { vol, ageH } = hourlySeries(candles, createdAt, nowSec);
 
   // Meta: the nightly embedding model's answer wins; otherwise keywords now.
@@ -159,9 +167,15 @@ export function buildResult({ address, chain, pair, candles, nowSec, data, store
   const corridors = data.corridors || {};
   const corridor = (meta && corridors.metas && corridors.metas[meta.id]) || corridors.global || null;
   const f = stageFeatures(vol, ageH, meta ? meta.age_days : null);
-  const prob = f ? postPeakProbability(f, data.model) : { p: 0.5, source: 'rule' };
-  const stage = stageLabel(prob.p, ageH);
-  const position = f ? corridorPosition(f.log_vol_now, vol.length - 1, corridor) : null;
+  const hasData = vol.some((v) => v > 0);
+  let stage;
+  if (ageH >= HOURS) stage = { key: 'mature', label: 'Older than 3 days', p: null, source: null };
+  else if (!hasData) stage = { key: 'too_early', label: 'No volume data yet', p: null, source: null };
+  else {
+    const prob = postPeakProbability(f, data.model);
+    stage = { ...stageLabel(prob.p, ageH), p: Math.round(prob.p * 100) / 100, source: prob.source };
+  }
+  const position = f && hasData && ageH < HOURS ? corridorPosition(f.log_vol_now, vol.length - 1, corridor) : null;
 
   return {
     address, chain,
@@ -171,6 +185,8 @@ export function buildResult({ address, chain, pair, candles, nowSec, data, store
     imageUrl: pair.info && pair.info.imageUrl,
     url: pair.url,
     ageH,
+    launchPair: launch.pairAddress,
+    launchDex: launch.dexId || null,
     marketCap: pair.marketCap || pair.fdv || null,
     liquidityUsd: (pair.liquidity && pair.liquidity.usd) || null,
     vol24: (pair.volume && pair.volume.h24) || null,
@@ -182,7 +198,7 @@ export function buildResult({ address, chain, pair, candles, nowSec, data, store
       tokenPeakWindowH: meta.token_peak_window || (data.metas.token_peak_window || null),
       conf: metaConf, source: metaSource,
     } : null,
-    stage: { ...stage, p: Math.round(prob.p * 100) / 100, source: prob.source },
+    stage,
     position,
     metaOptions: metas.map((m) => ({ id: m.id, name: m.name })),
   };

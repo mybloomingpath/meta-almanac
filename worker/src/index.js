@@ -1,6 +1,6 @@
 // Meta Almanac API — Cloudflare Worker (free plan).
 // Routes: GET /api/check, POST /api/vote, GET /api/trending, GET /api/ticker, GET /api/health
-import { detectChain, normalizeAddress, pickPair, buildResult, linksText, tokenize, classifyByKeywords, HOURS } from './lib.js';
+import { detectChain, normalizeAddress, pickPair, pickLaunchPair, buildResult, linksText, tokenize, classifyByKeywords, HOURS } from './lib.js';
 
 const DEX = 'https://api.dexscreener.com';
 const GT = 'https://api.geckoterminal.com/api/v2';
@@ -53,20 +53,25 @@ async function check(request, url, env, ctx) {
   const pair = pickPair(dex, chain);
   if (!pair) return json({ error: 'No trading pair found for this token on DexScreener yet.' }, 404);
 
+  // Always the token's FIRST 72 hours (from its earliest pool), so it lines up with the corridor.
+  const launch = pickLaunchPair(dex, chain, pair);
+  const createdAt = launch.pairCreatedAt ? Math.floor(launch.pairCreatedAt / 1000) : null;
+  const before = createdAt && now - createdAt > HOURS * 3600 ? `&before_timestamp=${createdAt + (HOURS + 1) * 3600}` : '';
   let candles = [];
   let candlesNote = null;
   try {
-    const gt = await getJson(`${GT}/networks/${chain}/pools/${pair.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS}&currency=usd`, { accept: 'application/json' });
+    const gt = await getJson(`${GT}/networks/${chain}/pools/${launch.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`, { accept: 'application/json' });
     candles = (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
   } catch (e) {
-    candlesNote = 'Volume history is temporarily unavailable (data provider limit). Try again shortly.';
+    console.log('geckoterminal failed', e.message);
+    candlesNote = `Volume history is temporarily unavailable (data provider: ${e.status || 'error'}). Try again in a minute.`;
   }
 
   const [data, stored] = await Promise.all([
     loadData(env),
     env.DB.prepare('SELECT meta_id, meta_conf, pinned FROM tokens WHERE address = ?').bind(address).first(),
   ]);
-  const result = buildResult({ address, chain, pair, candles, nowSec: now, data, stored });
+  const result = buildResult({ address, chain, pair, launch, candles, nowSec: now, data, stored });
   result.note = candlesNote;
 
   ctx.waitUntil(logCheck(env, address, chain, ipHash, now, pair));
@@ -190,7 +195,7 @@ async function loadData(env) {
 
 async function getJson(url, headers = {}, cacheTtl = 0) {
   const res = await fetch(url, { headers: { 'user-agent': 'meta-almanac/1.0', ...headers }, cf: cacheTtl ? { cacheTtl, cacheEverything: true } : undefined });
-  if (!res.ok) throw new Error(`${url} -> ${res.status}`);
+  if (!res.ok) { const err = new Error(`${url} -> ${res.status}`); err.status = res.status; throw err; }
   return res.json();
 }
 
