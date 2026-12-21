@@ -1,0 +1,79 @@
+name: Deploy API
+
+# Deploys the Cloudflare Worker and creates the database tables, with no Node.js
+# needed on your computer. Run it from Actions -> "Deploy API" -> "Run workflow".
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ["worker/src/**", "worker/wrangler.toml", "schema.sql"]
+
+permissions:
+  contents: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets
+        env:
+          T: ${{ secrets.CF_API_TOKEN }}
+          A: ${{ secrets.CF_ACCOUNT_ID }}
+          D: ${{ secrets.D1_DATABASE_ID }}
+          S: ${{ secrets.IP_SALT }}
+        run: |
+          missing=""
+          [ -z "$T" ] && missing="$missing CF_API_TOKEN"
+          [ -z "$A" ] && missing="$missing CF_ACCOUNT_ID"
+          [ -z "$D" ] && missing="$missing D1_DATABASE_ID"
+          [ -z "$S" ] && missing="$missing IP_SALT"
+          if [ -n "$missing" ]; then echo "::error::Add these repository secrets first:$missing"; exit 1; fi
+
+      - name: Fill in database id and site address
+        env:
+          D1_ID: ${{ secrets.D1_DATABASE_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          sed -i "s/PASTE-YOUR-D1-DATABASE-ID-HERE/${D1_ID}/" worker/wrangler.toml
+          if [ -n "$SITE_URL" ]; then
+            SITE_URL="${SITE_URL%/}"
+            sed -i "s#^SITE_URL = .*#SITE_URL = \"${SITE_URL}\"#; s#^ALLOWED_ORIGIN = .*#ALLOWED_ORIGIN = \"${SITE_URL}\"#" worker/wrangler.toml
+          fi
+
+      - name: Create tables (safe to repeat)
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CF_API_TOKEN }}
+          accountId: ${{ secrets.CF_ACCOUNT_ID }}
+          wranglerVersion: "4"
+          workingDirectory: worker
+          command: d1 execute meta-almanac --remote --file=../schema.sql
+
+      - name: Deploy Worker
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CF_API_TOKEN }}
+          accountId: ${{ secrets.CF_ACCOUNT_ID }}
+          wranglerVersion: "4"
+          workingDirectory: worker
+          command: deploy
+          secrets: |
+            IP_SALT
+        env:
+          IP_SALT: ${{ secrets.IP_SALT }}
+
+      - name: Put the API address into web/config.js
+        env:
+          URL: ${{ steps.deploy.outputs.deployment-url }}
+        run: |
+          URL="${URL%/}"
+          if [ -z "$URL" ]; then echo "No deployment URL reported; leaving config.js as is."; exit 0; fi
+          echo "API address: $URL"
+          sed -i "s#API_BASE: '[^']*'#API_BASE: '${URL}'#" web/config.js
+          git config user.name "meta-almanac-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add web/config.js
+          git diff --cached --quiet || (git commit -m "Set API address" && git push)
