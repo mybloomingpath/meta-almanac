@@ -1,0 +1,30 @@
+name: Hourly discovery
+
+# Finds newly launched tokens every hour, so the archive catches them on their first day.
+# Light and quick (about a minute); the heavy work stays in the nightly run.
+on:
+  schedule:
+    - cron: "7 * * * *"   # every hour at minute 7
+  workflow_dispatch: {}
+
+concurrency:
+  group: discover
+  cancel-in-progress: true
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests numpy
+      - name: Discover new pools
+        working-directory: pipeline
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: python run_all.py discover
