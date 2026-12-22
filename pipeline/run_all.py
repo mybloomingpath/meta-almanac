@@ -1,4 +1,7 @@
-"""Nightly run: collect -> classify -> build -> train. Each step logs and continues on failure."""
+"""Nightly run: collect -> classify -> build -> train. Each step logs and continues on failure.
+
+Run only some steps by naming them, e.g. `python run_all.py discover` (the hourly job).
+"""
 from __future__ import annotations
 
 import sys
@@ -36,7 +39,8 @@ def main(steps: list[str]) -> int:
             report[name] = {"error": str(e)}
             log.error("step %s failed:\n%s", name, traceback.format_exc())
     report["provider_calls"] = http.calls
-    write_json(WEB_DATA / "status.json", {"updated_at": now(), "report": report})
+    if not steps:  # partial runs (e.g. the hourly discovery) don't replace the nightly report
+        write_json(WEB_DATA / "status.json", {"updated_at": now(), "report": report})
     log.info("done: %s", report)
     return 1 if failed else 0
 
