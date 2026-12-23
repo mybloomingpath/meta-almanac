@@ -22,6 +22,7 @@ DAYS = 30  # daily view: first 30 days of a token
 
 MIN_CORRIDOR_TOKENS = 8
 COHORT_MIN = 30          # launch-cohort corridor once this many tokens were found young
+ALIVE_MIN = 20           # survival shares only from at least this many tokens found at launch
 ALIVE_USD = 1000         # "still trading" = at least $1k volume in a day
 LONG_RUNNING_DAYS = 30
 WAVE_MIN_DAYS = 8        # nightly records needed before a wave is shown
@@ -77,6 +78,23 @@ def meta_wave(recorded: list[float]) -> str | None:
     return "Revival" if r >= 1.3 else "Fading" if r <= 0.7 else "Steady"
 
 
+def _share_alive(members: list[dict], col: str, day_i: int, min_age_d: int, t: int):
+    """Share of tokens still trading at a given age. Only tokens found within 2 days of launch
+    count: famous survivors added later would make it look like nothing ever dies."""
+    known, alive = 0, 0
+    for m in members:
+        if not m.get("young"):
+            continue
+        if (t - (m["pair_created_at"] or m["first_seen"])) < min_age_d * 86400:
+            continue
+        v = m[col] if m[col] is not None else (m["daily"][day_i] if m["daily"] and len(m["daily"]) > day_i else None)
+        if v is None:
+            continue  # we never saw this token at that age: unknown, not dead
+        known += 1
+        alive += v >= ALIVE_USD
+    return (round(alive / known, 3), known) if known >= ALIVE_MIN else (None, known)
+
+
 def run(db: D1) -> dict:
     t = now()
     record_meta_daily(db)
@@ -105,6 +123,7 @@ def run(db: D1) -> dict:
         created = r["pair_created_at"] or r["first_seen"]
         # found within 2 days of launch, before anyone knew whether it would survive
         young_found = r["source"] == "discovery" and r["first_seen"] - created < 2 * 86400
+        r["young"] = young_found
         if r["hourly"]:
             all_hourly.append(r["hourly"])
             if young_found:
@@ -191,16 +210,7 @@ def run(db: D1) -> dict:
         top = max(chart) if chart and max(chart) > 0 else 1
 
         def share_alive(col: str, day_i: int, min_age_d: int):
-            known, alive = 0, 0
-            for m in members:
-                if (t - (m["pair_created_at"] or m["first_seen"])) < min_age_d * 86400:
-                    continue
-                v = m[col] if m[col] is not None else (m["daily"][day_i] if m["daily"] and len(m["daily"]) > day_i else None)
-                if v is None:
-                    continue  # we never saw this token at that age: unknown, not dead
-                known += 1
-                alive += v >= ALIVE_USD
-            return (round(alive / known, 3), known) if known >= 5 else (None, known)
+            return _share_alive(members, col, day_i, min_age_d, t)
 
         alive7, n7 = share_alive("vol24_d7", 7, 9)
         alive30, n30 = share_alive("vol24_d30", 30, 33)
@@ -237,12 +247,15 @@ def run(db: D1) -> dict:
     order = {"Early": 0, "Peak": 1, "Long-running": 2, "Cooling": 3, "Dead": 4}
     wave_order = {"Revival": 0, "Steady": 1, None: 2, "Fading": 3}
     metas_out.sort(key=lambda m: (order[m["stage"]], wave_order.get(m["wave"], 2), -m["vol24"], -m["tokens"]))
+    n_tracked = db.select_all("SELECT COUNT(*) AS n FROM tokens WHERE excluded = 0")[0]["n"]
+    g_alive7, g_n7 = _share_alive(toks, "vol24_d7", 7, 9, t)
     out = {
         "generated_at": t,
         "peak_window": [int(np.percentile(young_done, 25)), int(np.percentile(young_done, 75))] if len(young_done) >= 3 else None,
         "token_peak_window": [int(np.percentile(peaks_h, 25)), int(np.percentile(peaks_h, 75))] if len(peaks_h) >= MIN_CORRIDOR_TOKENS else None,
         "token_peak_window_days": peak_window(cohort_daily if use_cohort_d else all_daily, DAYS),
-        "tracked_tokens": len(toks),
+        "tracked_tokens": n_tracked,
+        "alive7": g_alive7, "alive7_n": g_n7,
         "metas": metas_out,
     }
     write_json(WEB_DATA / "metas.json", out)

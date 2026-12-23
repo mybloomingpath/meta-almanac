@@ -12,6 +12,7 @@ Runs entirely on free tiers: Cloudflare Pages + Workers + D1, and GitHub Actions
                ▼
             worker/ (Cloudflare Worker)  ──► DexScreener + GeckoTerminal (live token data)
                │  logs checks & votes, queues checked tokens
+               │  cron every 10 min: finds new Solana launches (worker/src/discover.js)
                ▼
             D1 database (schema.sql)
                ▲

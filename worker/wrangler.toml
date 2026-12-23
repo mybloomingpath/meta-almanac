@@ -2,6 +2,10 @@ name = "meta-almanac-api"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
+# Finds new launches every 10 minutes (free; Cloudflare runs it on time, unlike GitHub's scheduler).
+[triggers]
+crons = ["*/10 * * * *"]
+
 [vars]
 # Your Cloudflare Pages site address, without a trailing slash.
 SITE_URL = "https://meta-almanac.pages.dev"

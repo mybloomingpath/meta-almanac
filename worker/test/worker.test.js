@@ -281,3 +281,61 @@ test('daily candles: browser fallback when the provider refuses the server', asy
   assert.equal(r.daily.lastFull, 15);
   assert.ok(r.daily.series[5] > 4.8);
 });
+
+test('scheduled discovery adds new liquid Solana launches once', async () => {
+  const e = env();
+  const NEW = 'NewToken1111111111111111111111111111111pump';
+  const OLD = 'OldToken1111111111111111111111111111111pump';
+  const THIN = 'ThinToken111111111111111111111111111111pump';
+  e.DB.raw.prepare("INSERT INTO tokens (address, chain, first_seen, source) VALUES (?, 'solana', 1, 'discovery')").run(OLD);
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url); calls.push(u);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('token-profiles')) return ok([
+      { chainId: 'solana', tokenAddress: NEW, description: 'a frog that trades' },
+      { chainId: 'solana', tokenAddress: OLD }, { chainId: 'base', tokenAddress: '0xabc' }, { chainId: 'solana', tokenAddress: THIN }]);
+    if (u.includes('token-boosts') || u.includes('community-takeovers')) return ok([]);
+    if (u.includes('geckoterminal')) return new Response('slow down', { status: 429 });
+    if (u.includes('/tokens/v1/solana/')) {
+      assert.ok(!u.includes(OLD), 'already-known tokens are not re-fetched');
+      const pair = (addr, liq, created, name) => ({ chainId: 'solana', pairAddress: 'P' + liq, baseToken: { address: addr, name, symbol: name.toUpperCase() }, liquidity: { usd: liq }, volume: { h24: 9000 }, marketCap: 50000, pairCreatedAt: created });
+      return ok([pair(NEW, 40000, (NOW - 3600) * 1000, 'Frog'), pair(NEW, 12000, (NOW - 7200) * 1000, 'Frog'), pair(THIN, 900, NOW * 1000, 'Thin')]);
+    }
+    return new Response('nope', { status: 404 });
+  };
+  const { discover } = await import('../src/discover.js');
+  const r = await discover(e, NOW);
+  assert.equal(r.added, 1);
+  const row = e.DB.raw.prepare('SELECT * FROM tokens WHERE address = ?').get(NEW);
+  assert.equal(row.source, 'discovery');
+  assert.equal(row.liquidity_usd, 40000);             // most liquid pool
+  assert.equal(row.pair_created_at, NOW - 7200);       // earliest pool = launch
+  assert.equal(row.description, 'a frog that trades');
+  assert.equal(e.DB.raw.prepare('SELECT COUNT(*) n FROM tokens').get().n, 2); // thin and base skipped
+  assert.equal((await discover(e, NOW)).added, 0);    // second run: nothing new
+});
+
+test('one plain verdict for every age', async () => {
+  const { verdict } = await import('../src/lib.js');
+  const st = (p) => ({ p });
+  assert.equal(verdict({ ageH: 1, stage: st(0.2), daily: null, hourlyHasData: true }).key, 'too_early');
+  assert.equal(verdict({ ageH: 10, stage: st(0.2), daily: null, hourlyHasData: true }).key, 'before');
+  assert.equal(verdict({ ageH: 10, stage: st(0.5), daily: null, hourlyHasData: true }).key, 'in_window');
+  assert.equal(verdict({ ageH: 10, stage: st(0.9), daily: null, hourlyHasData: true }).label, 'After typical peak');
+  const d = (extra) => ({ kind: 'launch', hasData: true, peakWindowD: null, lastFull: 9, raw: [5, 100, 40, 20, 10, 8, 6, 5, 4, 3], ...extra });
+  assert.equal(verdict({ ageH: 240, stage: st(null), daily: d({ peakWindowD: [0, 2] }) }).key, 'after');
+  assert.equal(verdict({ ageH: 100, stage: st(null), daily: d({ peakWindowD: [3, 6] }) }).key, 'in_window');
+  assert.equal(verdict({ ageH: 240, stage: st(null), daily: d() }).key, 'after');         // own volume fell from its peak
+  assert.equal(verdict({ ageH: 24 * 200, stage: st(null), daily: null }).key, 'after');   // long past launch
+  assert.equal(verdict({ ageH: 100, stage: st(null), daily: null }).key, 'too_early');
+});
+
+test('tokens past 180 days get the last 30 days in daily candles', async () => {
+  const { recentDailySeries } = await import('../src/lib.js');
+  const today = Math.floor(NOW / 86400) * 86400;
+  const v = recentDailySeries([[today, 0, 0, 0, 0, 500], [today - 29 * 86400, 0, 0, 0, 0, 7], [today - 40 * 86400, 0, 0, 0, 0, 9]], NOW);
+  assert.equal(v.length, 30);
+  assert.equal(v[29], 500);
+  assert.equal(v[0], 7);
+});

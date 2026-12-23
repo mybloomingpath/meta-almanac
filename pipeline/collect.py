@@ -15,12 +15,12 @@ MIN_LIQ = env_int("MIN_LIQUIDITY_USD", 10000)
 DAILY_DAYS = 37
 
 
-def discover(db: D1, http: Http) -> int:
+def discover(db: D1, http: Http, pages: int = 2) -> int:
     """New and trending pools from GeckoTerminal with real liquidity."""
     rows, t = [], now()
     for chain in CHAINS:
         for kind in ("new_pools", "trending_pools"):
-            for page in (1, 2):
+            for page in range(1, pages + 1):
                 body = http.get(f"{GT}/networks/{chain}/{kind}?page={page}&include=base_token")
                 if not body:
                     continue

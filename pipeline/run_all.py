@@ -19,7 +19,7 @@ def main(steps: list[str]) -> int:
     db, http = D1(), Http()
     db.migrate()
     plan = [
-        ("discover", lambda: collect.discover(db, http)),
+        ("discover", lambda: collect.discover(db, http, pages=10)),  # GeckoTerminal allows up to 10 pages
         ("dxmetas", lambda: dxmetas.run(db, http)),
         ("refresh", lambda: collect.refresh(db, http)),
         ("describe", lambda: collect.describe(db, http)),

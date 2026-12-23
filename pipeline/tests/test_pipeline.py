@@ -340,3 +340,15 @@ def test_corridor_is_flagged_preliminary_until_enough_launch_cohort(env):
     g = json.loads((tmp / "web" / "corridors.json").read_text())["global"]
     # every fake token was first seen days after launch, so none count as launch cohort
     assert g["preliminary"] is True and g["basis"] == "all tracked tokens"
+
+
+def test_alive_share_counts_only_tokens_found_at_launch():
+    import build
+    t = 1_800_000_000
+    day = 86400
+    famous = [{"young": False, "pair_created_at": t - 400 * day, "first_seen": t, "vol24_d7": 5e6, "daily": None} for _ in range(30)]
+    assert build._share_alive(famous, "vol24_d7", 7, 9, t) == (None, 0)  # survivors only: no share
+    launch = [{"young": True, "pair_created_at": t - 20 * day, "first_seen": t - 20 * day, "vol24_d7": (5000 if i < 4 else 10), "daily": None}
+              for i in range(20)]
+    assert build._share_alive(famous + launch, "vol24_d7", 7, 9, t) == (0.2, 20)
+    assert build._share_alive(launch[:19], "vol24_d7", 7, 9, t) == (None, 19)  # too few yet

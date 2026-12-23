@@ -1,5 +1,6 @@
 // Meta Almanac API — Cloudflare Worker (free plan).
 // Routes: GET /api/check, POST /api/vote, GET /api/trending, GET /api/ticker, GET /api/health
+import { discover } from './discover.js';
 import { detectChain, normalizeAddress, pickPair, pickLaunchPair, buildResult, linksText, tokenize, classifyByKeywords, HOURS, DAYS } from './lib.js';
 
 const DEX = 'https://api.dexscreener.com';
@@ -9,6 +10,10 @@ const RATE_WINDOW_S = 600;
 const RATE_MAX = 30;
 
 export default {
+  // Cloudflare cron (see wrangler.toml): finds newly launched tokens every 10 minutes.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(discover(env).catch((err) => console.error('discover failed', err)));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') return cors(new Response(null, { status: 204 }), env);
@@ -90,9 +95,10 @@ async function check(request, url, env, ctx) {
   const before = window === 'launch' ? `&before_timestamp=${createdAt + (HOURS + 1) * 3600}` : '';
   const candlesUrl = `${GT}/networks/${chain}/pools/${histPair.pairAddress}/ohlcv/hour?aggregate=1&limit=${HOURS + 1}&currency=usd${before}`;
   // Tokens past their first 3 days also get the first 30 days in daily candles.
+  // launch: the first 30 days (comparable with similar tokens); recent: the last 30 days.
   const dailyUrl = window === 'launch'
     ? `${GT}/networks/${chain}/pools/${launch.pairAddress}/ohlcv/day?aggregate=1&limit=${DAYS + 1}&currency=usd&before_timestamp=${createdAt - (createdAt % 86400) + (DAYS + 1) * 86400}`
-    : null;
+    : window === 'recent' ? `${GT}/networks/${chain}/pools/${pair.pairAddress}/ohlcv/day?aggregate=1&limit=${DAYS + 1}&currency=usd` : null;
   const ohlcv = (gt) => (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
   let candles = [];
   let dailyCandles = null;

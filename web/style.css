@@ -86,3 +86,9 @@ a.tr:hover { background: #15160f; color: var(--text); }
 footer.foot { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px 24px; justify-content: space-between; }
 .skeleton { color: var(--muted); padding: 24px 0; }
 @media (max-width: 560px) { h1 { font-size: 34px; } .tokhead .nm { font-size: 24px; } .tile .v { font-size: 19px; } .card { padding: 16px; } }
+
+details.more { margin-top: 12px; }
+details.more > summary { cursor: pointer; color: var(--muted); font-size: 14px; padding: 8px 2px; list-style: none; }
+details.more > summary::before { content: '▸ '; }
+details.more[open] > summary::before { content: '▾ '; }
+details.more > summary:hover { color: var(--text, #f0f0ea); }

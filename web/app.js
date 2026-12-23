@@ -176,19 +176,64 @@
       .finally(() => { btn.disabled = false; btn.textContent = 'Check'; });
   }
 
+  // Age in plain words: hours for the first 2 days, then days.
+  const ageText = (h) => (h == null ? '—' : h < 48 ? `${h} h` : `${Math.floor(h / 24)} days`);
+  const VERDICT_STYLE = { too_early: 'too_early', before: 'early', in_window: 'peak', after: 'post_peak' };
+
+  // One chart: the token's line over the similar-token band. unit: 'hour' | 'day'.
+  function volumeChart({ title, values, corridor, len, unit, nowIndex, left, right, mid, foot }) {
+    const pad = (a) => Array.from({ length: len }, (_, i) => (a && a[i] != null ? a[i] : null));
+    const hasVol = (values || []).some((v) => v > 0);
+    const c = corridor;
+    return h('div', { class: 'card chart', style: 'margin-top:12px' },
+      h('div', { class: 'row', style: 'display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px' },
+        h('h2', {}, title),
+        h('span', { class: 'legend' },
+          h('span', {}, h('span', { style: 'color:var(--lime)' }, '━ '), 'this token'),
+          c ? h('span', {}, h('span', { style: 'color:#8fa0b8' }, '┅ '), `typical (${c.scope === 'meta' ? 'this meta' : 'similar tokens'}${c.preliminary ? ', preliminary' : ''})`) : null,
+          c ? h('span', {}, h('span', { style: 'color:#4a5a70' }, '■ '), 'usual range') : null)),
+      !hasVol ? h('p', { class: 'muted', style: 'margin:40px 0;text-align:center' }, 'No trading volume data loaded.') : lineChart({
+        len, usd: true, label: title,
+        band: c ? { lo: pad(c.p25), hi: pad(c.p75) } : null,
+        lines: [...(c ? [{ values: pad(c.p50), color: '#8fa0b8', dash: '6 5', width: 2 }] : []), { values: pad(values), color: '#c6f432', width: 3 }],
+        marker: nowIndex != null ? { i: nowIndex, value: values[nowIndex] } : null,
+      }),
+      h('div', { class: 'scale' }, h('span', {}, left), h('span', { class: 'mid', style: 'color:var(--amber)' }, mid || ''), h('span', {}, right)),
+      h('p', { class: 'muted small', style: 'margin:8px 0 0' }, `USD volume per ${unit}, log scale.` + (foot ? ' ' + foot : '')
+        + (c && c.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived, so “typical” may look stronger than a real launch.' : '')));
+  }
+
   function renderResult(r) {
     const m = r.meta;
-    const stage = r.stage || {};
+    const v = r.verdict || { key: 'too_early', label: 'Too early to tell', why: '' };
+    const dd = r.daily;
+    const live = r.window === 'live';
+    const recent = r.window === 'recent';
+    const ageD = Math.floor((r.ageH || 0) / 24);
     const frag = h('div');
     frag.append(h('div', { class: 'tokhead' },
       r.imageUrl ? h('img', { src: r.imageUrl, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : null,
       h('span', { class: 'nm' }, r.symbol ? `$${r.symbol}` : r.name || 'Token'),
-      badge(stage.label || '—', stage.key),
+      badge(v.label, VERDICT_STYLE[v.key]),
       h('span', { class: 'muted small' }, m ? `meta: ${m.name} · ${m.curated ? 'curated by DexScreener' : `${m.source}${m.conf ? ` · ${pct(m.conf)} match` : ''}`}` : 'meta: not matched yet')));
     frag.append(h('div', { class: 'grid g4' },
-      tile('Age (first pool)', hours(r.ageH)), tile('Market cap', usd(r.marketCap)), tile('Liquidity', usd(r.liquidityUsd)), tile('24h volume', usd(r.vol24))));
+      tile('Age', ageText(r.ageH)), tile('Market cap', usd(r.marketCap)), tile('Liquidity', usd(r.liquidityUsd)), tile('24h volume', usd(r.vol24))));
 
+    // The answer, in words, with one clock in the same unit as the chart below.
     const clocks = h('div', { class: 'grid g2' });
+    let tokClock;
+    if (live) {
+      const tw = m && m.tokenPeakWindowH;
+      tokClock = clock(`Hour ${r.ageH} of its life`, v.label, r.ageH, 72, tw, 'launch', 'day 3', tw ? `similar tokens were busiest: hour ${tw[0]}–${tw[1]}` : 'typical peak: not enough history yet');
+    } else if (!recent && ageD < 30) {
+      const wd = dd && dd.peakWindowD;
+      tokClock = clock(`Day ${ageD} of its life`, v.label, ageD, 30, wd, 'launch', 'day 30', wd ? `similar tokens were busiest: day ${wd[0]}–${wd[1]}` : 'typical peak: not enough history yet');
+    } else {
+      tokClock = h('div', { class: 'card clock' },
+        h('div', { class: 'row' }, h('strong', {}, `Day ${ageD} of its life`), h('span', { class: 'mono', style: 'color:var(--amber)' }, v.label)),
+        h('p', { class: 'muted small', style: 'margin:12px 0 0' }, 'Well past the launch phase, when most memecoins make their main move.'));
+    }
+    clocks.append(tokClock);
     if (m && m.longRunning) {
       const waveTxt = m.wave ? { Revival: 'Revival: volume rising again', Steady: 'Steady: volume holding', Fading: 'Fading: volume dropping' }[m.wave] : 'wave: reading nightly volume, needs 8 nights';
       clocks.append(h('div', { class: 'card clock' },
@@ -198,98 +243,42 @@
     } else if (m && m.ageDays != null) {
       const win = m.peakWindowDays;
       const max = Math.max(40, Math.ceil(m.ageDays * 1.15));
-      clocks.append(clock(`Meta clock · ${m.name}`, `day ${Math.floor(m.ageDays)}`, m.ageDays, max, win, 'day 0', `day ${max}`, win ? `typical peak: day ${win[0]}–${win[1]}` : 'peak window: not enough history yet'));
-    }
-    const tw = m && m.tokenPeakWindowH;
-    const dd = r.daily;
-    if (dd && r.ageH >= 72) {
-      const wd = dd.peakWindowD;
-      const midD = dd.ageD >= 30 ? 'past the first 30 days' : wd ? `typical daily peak: day ${wd[0]}–${wd[1]}` : 'daily peak window: not enough history yet';
-      clocks.append(clock('Token clock', `day ${dd.ageD}`, Math.min(dd.ageD, 30), 30, wd, 'day 0', 'day 30', midD));
-    } else {
-      const midTok = r.ageH >= 72 ? 'past the 72 h launch window' : tw ? `typical peak: ${tw[0]}–${tw[1]} h` : 'peak window: not enough history yet';
-      clocks.append(clock('Token clock', hours(r.ageH), Math.min(r.ageH, 72), 72, tw, '0 h', '72 h', midTok));
+      clocks.append(clock(`Meta · ${m.name}`, `day ${Math.floor(m.ageDays)}`, m.ageDays, max, win, 'day 0', `day ${max}`, win ? `metas usually peak: day ${win[0]}–${win[1]}` : 'peak window: not enough history yet'));
     }
     frag.append(clocks);
 
-    const c = r.corridor;
-    const len = 72;
-    const series = r.series || [];
-    const recent = r.window === 'recent';
-    const hasVol = series.some((v) => v > 0);
-    const pad = (a) => Array.from({ length: len }, (_, i) => (a && a[i] != null ? a[i] : null));
-    frag.append(h('div', { class: 'card chart', style: 'margin-top:12px' },
-      h('div', { class: 'row', style: 'display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px' },
-        h('h2', {}, recent ? 'Hourly volume, last 72 hours' : c ? 'Hourly volume vs. similar tokens' : r.ageH >= 72 ? 'Hourly volume, first 72 hours' : 'Hourly volume so far'),
-        h('span', { class: 'legend' },
-          h('span', {}, h('span', { style: 'color:var(--lime)' }, '━ '), 'this token'),
-          c ? h('span', {}, h('span', { style: 'color:#8fa0b8' }, '┅ '), `median (${c.scope === 'meta' ? 'this meta' : c.basis || 'all tokens'}${c.preliminary ? ', preliminary' : ''})`) : null,
-          c ? h('span', {}, h('span', { style: 'color:#4a5a70' }, '■ '), 'middle 50%') : null)),
-      !hasVol ? h('p', { class: 'muted', style: 'margin:40px 0;text-align:center' }, r.note ? 'No hourly volume data loaded.' : 'No hourly trading volume in this window.') : lineChart({
-        len, usd: true, label: recent ? 'Hourly volume of this token over the last 72 hours' : 'Hourly volume of this token compared with the range of similar tokens',
-        band: c ? { lo: pad(c.p25), hi: pad(c.p75) } : null,
-        lines: [
-          ...(c ? [{ values: pad(c.p50), color: '#8fa0b8', dash: '6 5', width: 2 }] : []),
-          { values: pad(series), color: '#c6f432', width: 3 },
-        ],
-        marker: series.length && r.ageH < 72 ? { i: Math.min(series.length - 1, len - 1), value: series[Math.min(series.length - 1, len - 1)] } : null,
-      }),
-      recent
-        ? h('div', { class: 'scale' }, h('span', {}, '72 h ago'), h('span', { class: 'mid' }, 'recent trading'), h('span', {}, 'now'))
-        : h('div', { class: 'scale' }, h('span', {}, '0 h'), h('span', { class: 'mid', style: 'color:var(--amber)' }, r.ageH >= 72 ? 'launch window' : `● now: ${hours(r.ageH)}`), h('span', {}, '72 h')),
-      h('p', { class: 'muted small', style: 'margin:8px 0 0' }, recent
-        ? 'Log scale of USD volume per hour. The free data source keeps only the last 180 days, so for older tokens we show recent trading instead of the launch, with no comparison.'
-        : 'Log scale of USD volume per hour since the pool opened.' + (r.ageH >= 72 ? ' This token is older than 72 hours, so the chart shows its first 72.' : '')
-          + (c && c.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived, so it may look stronger than a typical launch.' : ''))));
-
-    if (dd) {
-      const dc = dd.corridor;
-      const dl = 30;
-      const dpad = (a) => Array.from({ length: dl }, (_, i) => (a && a[i] != null ? a[i] : null));
-      const now = Math.min(dd.lastFull, dl - 1);
-      frag.append(h('div', { class: 'card chart', style: 'margin-top:12px' },
-        h('div', { class: 'row', style: 'display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px' },
-          h('h2', {}, dc ? 'Daily volume vs. similar tokens, first 30 days' : 'Daily volume, first 30 days'),
-          h('span', { class: 'legend' },
-            h('span', {}, h('span', { style: 'color:var(--lime)' }, '━ '), 'this token'),
-            dc ? h('span', {}, h('span', { style: 'color:#8fa0b8' }, '┅ '), `median (${dc.scope === 'meta' ? 'this meta' : dc.basis || 'all tokens'}${dc.preliminary ? ', preliminary' : ''})`) : null,
-            dc ? h('span', {}, h('span', { style: 'color:#4a5a70' }, '■ '), 'middle 50%') : null)),
-        !dd.hasData ? h('p', { class: 'muted', style: 'margin:40px 0;text-align:center' }, 'No daily volume data loaded.') : lineChart({
-          len: dl, usd: true, label: 'Daily volume of this token over its first 30 days, compared with similar tokens',
-          band: dc ? { lo: dpad(dc.p25), hi: dpad(dc.p75) } : null,
-          lines: [...(dc ? [{ values: dpad(dc.p50), color: '#8fa0b8', dash: '6 5', width: 2 }] : []), { values: dpad(dd.series.slice(0, now + 1)), color: '#c6f432', width: 3 }],
-          marker: dd.ageD < dl ? { i: now, value: dd.series[now] } : null,
-        }),
-        h('div', { class: 'scale' }, h('span', {}, 'day 0'), h('span', { class: 'mid', style: 'color:var(--amber)' }, dd.ageD < dl ? `● day ${now}, the last full day` : 'first 30 days'), h('span', {}, 'day 29')),
-        h('p', { class: 'muted small', style: 'margin:8px 0 0' }, 'Log scale of USD volume per day (UTC days since the pool opened). Today is still running, so the line stops at yesterday.'
-          + (dc ? '' : ' The comparison appears once the archive holds enough tokens older than 37 days, about a month after launch of the site.')
-          + (dc && dc.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived.' : ''))));
+    // One main chart that follows the token's age.
+    const hourly = () => volumeChart({
+      title: 'Volume since launch, by hour', values: r.series || [], corridor: r.corridor, len: 72, unit: 'hour',
+      nowIndex: live && (r.series || []).length ? Math.min(r.series.length - 1, 71) : null,
+      left: 'launch', right: 'day 3', mid: live ? `● now: hour ${r.ageH}` : 'first 3 days',
+    });
+    if (live) frag.append(hourly());
+    else if (dd && dd.kind === 'recent') {
+      frag.append(volumeChart({ title: 'Volume, last 30 days', values: dd.series, corridor: null, len: 30, unit: 'day', nowIndex: null,
+        left: '30 days ago', right: 'today', mid: '', foot: 'The free data source keeps only about 6 months, so launches this old cannot be compared.' }));
+    } else if (dd) {
+      const now = Math.min(dd.lastFull, 29);
+      frag.append(volumeChart({ title: ageD < 30 ? 'Volume since launch, by day' : 'Volume in its first 30 days, by day', values: dd.series.slice(0, now + 1), corridor: dd.corridor, len: 30, unit: 'day',
+        nowIndex: ageD < 30 ? now : null, left: 'launch', right: 'day 30', mid: ageD < 30 ? `● yesterday: day ${now}` : 'first 30 days',
+        foot: (ageD < 30 ? 'Today is still running, so the line stops at yesterday.' : '') + (dd.corridor ? '' : ' The comparison with similar tokens appears once the archive has enough month-old tokens.') }));
+    } else if (!recent) frag.append(hourly());
+    // Extra: the launch, hour by hour, for those who want it.
+    if (!live && !recent && dd && (r.series || []).some((x) => x > 0)) {
+      frag.append(h('details', { class: 'more' }, h('summary', {}, 'Show launch details: first 3 days, hour by hour'), hourly()));
     }
 
-    const why = [];
-    if (stage.key === 'mature') why.push(recent
-      ? 'This token is older than 6 months. The stage model is built for the first 72 hours of new tokens, so here you see only its recent trading.'
-      : 'This token is older than 3 days. The stage model is built for the first 72 hours, so the chart shows how its launch compared with similar tokens.');
-    else if (stage.p == null) why.push('There is no hourly volume data for this token yet, so its stage cannot be judged.');
-    else if (stage.key === 'too_early') why.push('The pool is under 2 hours old, so there is too little trading to compare.');
-    else why.push(`Probability the volume peak is already behind it: ${prob(stage.p)} (${stage.source === 'model' ? 'trained model' : 'simple rule until the model has enough data'}).`);
+    const why = [v.why];
     if (r.position) why.push(`Right now its hourly volume is ${r.position} of similar tokens at the same age.`);
-    if (dd && dd.hasData) {
-      const pk = dd.series.indexOf(Math.max(...dd.series));
-      why.push(`Its busiest day so far was day ${pk}` + (dd.peakWindowD ? `; similar tokens usually peak on day ${dd.peakWindowD[0]}–${dd.peakWindowD[1]}.` : '.'));
-      if (dd.position) why.push(`Yesterday its volume was ${dd.position} of similar tokens on the same day of their life.`);
-    }
-    if (r.ageH >= 72 && !recent && r.series && r.series.some((v) => v > 0)) {
-      const pk = r.series.indexOf(Math.max(...r.series));
-      why.push(`Its launch volume peaked at hour ${pk}.`);
-    }
+    if (dd && dd.position) why.push(`Yesterday its volume was ${dd.position} of similar tokens on the same day of their life.`);
+    if (live && r.stage && r.stage.p != null) why.push(`Chance the busiest hours are already behind it: ${prob(r.stage.p)} (${r.stage.source === 'model' ? 'trained model' : 'simple rule until the model has enough data'}).`);
     if (m && m.longRunning) why.push(`The meta “${m.name}” has been around since ${monthYear(m.firstTokenAt)}.` + (m.wave === 'Revival' ? ' Its volume is rising again: a new wave.' : m.wave === 'Fading' ? ' Its volume is dropping: late tokens rarely do well here.' : m.wave === 'Steady' ? ' Its volume is holding steady.' : ' Its current wave needs a few more nights of data.'));
-    else if (m && m.peakWindowDays && m.ageDays > m.peakWindowDays[1]) why.push(`The meta itself is older than the usual peak window, and late tokens in a mature meta rarely get a second wave.`);
-    if (m && !m.longRunning && m.peakWindowDays && m.ageDays <= m.peakWindowDays[1]) why.push('The meta is still inside its usual peak window.');
+    else if (m && m.peakWindowDays && m.ageDays > m.peakWindowDays[1]) why.push('The meta itself is older than the usual peak window, and late tokens in a mature meta rarely get a second wave.');
+    else if (m && m.peakWindowDays) why.push('The meta is still inside its usual peak window.');
     if (r.note) why.push(r.note);
 
     frag.append(h('div', { class: 'grid g2' },
-      h('div', { class: 'card note' }, h('div', { class: 't' }, 'How similar tokens behaved'), ...why.map((t) => h('p', { style: 'margin:6px 0 0' }, t))),
+      h('div', { class: 'card note' }, h('div', { class: 't' }, 'Why'), ...why.filter(Boolean).map((t) => h('p', { style: 'margin:6px 0 0' }, t))),
       voteBox(r)));
     frag.append(h('div', { class: 'acts', style: 'display:flex;flex-wrap:wrap;gap:8px;margin-top:16px' },
       m ? h('a', { class: 'btn ghost', href: `#/meta/${m.id}`, style: 'display:inline-flex;align-items:center;text-decoration:none' }, `Open meta “${m.name}” →`) : null,
@@ -359,13 +348,14 @@
       || (filter === 'dead' && (m.stage === 'Dead' || m.wave === 'Fading'))
       || (filter === 'early' && (m.stage === 'Early' || m.wave === 'Revival'));
     const peaks = metas.filter((m) => !m.long_running).map((m) => m.peak_day).filter((x) => x != null).sort((a, b) => a - b);
-    const a7 = metas.map((m) => m.alive7).filter((x) => x != null);
+    // Only tokens found at launch count (survivors added later would show ~100%); null until 20 of them.
+    const a7 = d && d.alive7 != null ? pct(d.alive7) : 'collecting…';
     show(
       h('h1', {}, 'How memecoin metas live and die'),
       h('p', { class: 'lead' }, 'An automatic archive of narratives: days to peak, how many tokens survive, and when it is already late.'),
       h('div', { class: 'grid g4', style: 'margin-top:28px' },
         tile('Median days to peak (new metas)', peaks.length ? String(peaks[Math.floor(peaks.length / 2)]) : '—'),
-        tile('Tokens still trading at day 7', a7.length ? pct(a7.reduce((x, y) => x + y, 0) / a7.length) : '—'),
+        tile('Tokens still trading at day 7', a7),
         tile('Metas in the archive', String(metas.length)),
         tile('Tokens tracked', d && d.tracked_tokens != null ? d.tracked_tokens.toLocaleString('en-US') : '—')),
       h('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;margin-top:32px' },

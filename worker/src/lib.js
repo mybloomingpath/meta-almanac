@@ -87,6 +87,51 @@ export function dailySeries(candles, createdAt, nowSec) {
   return { vol, ageD };
 }
 
+// Daily USD volume for the last 30 days (oldest first, last entry = today).
+export function recentDailySeries(candles, nowSec) {
+  const vol = new Array(DAYS).fill(0);
+  const today = Math.floor(nowSec / 86400);
+  for (const c of candles || []) {
+    const i = DAYS - 1 - (today - Math.floor(Number(c[0]) / 86400));
+    if (i >= 0 && i < DAYS) vol[i] += Number(c[5]) || 0;
+  }
+  return vol;
+}
+
+// One plain-language answer to "is it early or late?", whatever the token's age.
+//   key: too_early | before | in_window | after
+export function verdict({ ageH, stage, daily, tokenPeakWindowH, hourlyHasData }) {
+  const out = (key, why) => ({ key, label: VERDICT_LABELS[key], why });
+  if (ageH < HOURS) {
+    if (!hourlyHasData || stage.p == null || ageH < 2) return out('too_early', 'The token is only a few hours old, so there is too little trading to compare.');
+    const w = tokenPeakWindowH;
+    const win = w ? ` Similar tokens usually had their busiest hour around hour ${w[0]}–${w[1]}.` : '';
+    if (stage.p < 0.35) return out('before', `Its volume still looks like it is building.${win}`);
+    if (stage.p < 0.65) return out('in_window', `It is around the age when similar tokens were busiest.${win}`);
+    return out('after', `Its volume pattern looks like similar tokens after their busiest hours.${win}`);
+  }
+  const ageD = Math.floor(ageH / 24);
+  const wd = daily && daily.peakWindowD;
+  if (wd) {
+    const win = ` Similar tokens usually had their busiest day on day ${wd[0]}–${wd[1]}; this one is on day ${ageD}.`;
+    if (ageD < wd[0]) return out('before', `It is younger than the age when similar tokens were busiest.${win}`);
+    if (ageD <= wd[1]) return out('in_window', `It is at the age when similar tokens were busiest.${win}`);
+    return out('after', `It is older than the age when similar tokens were busiest.${win}`);
+  }
+  // No archive window yet: judge from the token's own volume.
+  if (daily && daily.hasData && daily.kind === 'launch') {
+    const v = daily.raw;
+    const last = v[daily.lastFull];
+    const peak = Math.max(...v);
+    const pk = v.indexOf(peak);
+    if (peak > 0 && pk < daily.lastFull && last < 0.3 * peak) return out('after', `Its busiest day was day ${pk}; yesterday it traded under a third of that.`);
+    if (peak > 0 && pk >= daily.lastFull - 1) return out('in_window', `Its busiest days are right now (day ${pk}).`);
+  }
+  if (ageD >= DAYS) return out('after', `It is ${ageD} days old. Memecoins usually do their main move in the first days.`);
+  return out('too_early', 'The archive does not have enough similar tokens yet to judge this age.');
+}
+export const VERDICT_LABELS = { too_early: 'Too early to tell', before: 'Before typical peak', in_window: 'In typical peak window', after: 'After typical peak' };
+
 const log1p10 = (x) => Math.log10(1 + Math.max(0, x));
 
 // Features for the stage model. Must match pipeline/features.py exactly.
@@ -207,13 +252,19 @@ export function buildResult({ address, chain, pair, launch, candles, dailyCandle
 
   // 30-day view for tokens past their first 3 days (and inside the free 180-day data window).
   let daily = null;
+  if (dailyCandles && window === 'recent') {
+    const vol = recentDailySeries(dailyCandles, nowSec);
+    daily = { kind: 'recent', series: vol.map(log1p10), raw: vol, ageD: Math.floor(ageH / 24), lastFull: DAYS - 2, hasData: vol.some((v) => v > 0), corridor: null, peakWindowD: null, position: null };
+  }
   if (dailyCandles && window === 'launch') {
     const ds = dailySeries(dailyCandles, createdAt, nowSec);
     const dcor = (meta && corridors.daily_metas && corridors.daily_metas[meta.id]) || corridors.daily_global || null;
     const lastFull = Math.min(ds.vol.length - 1, Math.max(0, ds.ageD - 1)); // today is still running
     const metasData = data.metas || {};
     daily = {
+      kind: 'launch',
       series: ds.vol.map(log1p10),
+      raw: ds.vol,
       ageD: ds.ageD,
       lastFull,
       hasData: ds.vol.some((v) => v > 0),
@@ -255,8 +306,9 @@ export function buildResult({ address, chain, pair, launch, candles, dailyCandle
       conf: metaConf, source: metaSource,
     } : null,
     stage,
+    verdict: verdict({ ageH, stage, daily, tokenPeakWindowH: meta ? (meta.token_peak_window || (data.metas.token_peak_window || null)) : ((data.metas && data.metas.token_peak_window) || null), hourlyHasData: hasData }),
     position,
-    daily,
+    daily: daily ? (({ raw, ...rest }) => rest)(daily) : null,
     metaOptions: metas.map((m) => ({ id: m.id, name: m.name })),
   };
 }
