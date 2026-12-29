@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS tokens (
   vol24_d7       REAL,                      -- 24h volume recorded when the token was ~7 days old
   vol24_d30      REAL,                      -- same at ~30 days
   vol24_at       INTEGER,                   -- when vol24 was last refreshed by the pipeline
-  excluded       INTEGER NOT NULL DEFAULT 0 -- 1 = not a memecoin (tokenized stock, stablecoin, wrapped asset)
+  excluded       INTEGER NOT NULL DEFAULT 0, -- 1 = not a memecoin (tokenized stock, stablecoin, wrapped asset)
+  liq_peak       REAL,                      -- highest liquidity the pipeline has seen
+  rugged_at      INTEGER                    -- set when liquidity fell below 10% of liq_peak (liquidity pulled)
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_meta ON tokens(meta_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_symbol ON tokens(symbol COLLATE NOCASE);

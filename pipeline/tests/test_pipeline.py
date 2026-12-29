@@ -168,6 +168,20 @@ def test_full_pipeline_learns_metas_and_model(env):
     assert cor["global"] and len(cor["global"]["p50"]) == 72
     assert cor["daily_global"] and len(cor["daily_global"]["p50"]) == 30 and cor["daily_global"]["n"] >= 8
     assert metas["token_peak_window_days"] is not None
+    assert metas["unsorted_tokens"] >= 0 and "rugged_share" in metas
+    starts = json.loads((tmp / "web" / "starts.json").read_text())
+    assert len(starts["tokens"]) == 78 and len(starts["tokens"][0]["h"]) == 72
+    assert {"a", "s", "m", "c", "h", "p24", "ph", "v24", "st"} <= set(starts["tokens"][0])
+
+    # A rugged token leaves the corridor and the examples' status says so.
+    victim = starts["tokens"][0]["a"]
+    db.query("UPDATE tokens SET rugged_at = ? WHERE address = ?", [1, victim])
+    n_before = cor["global"]["n"]
+    build.run(db)
+    assert json.loads((tmp / "web" / "corridors.json").read_text())["global"]["n"] == n_before - 1
+    st = {r["a"]: r["st"] for r in json.loads((tmp / "web" / "starts.json").read_text())["tokens"]}
+    assert st[victim] == "rugged"
+    db.query("UPDATE tokens SET rugged_at = NULL WHERE address = ?", [victim])
 
     t = train.run(db)
     assert t["trained"] and t["deployed"], t
@@ -352,3 +366,21 @@ def test_alive_share_counts_only_tokens_found_at_launch():
               for i in range(20)]
     assert build._share_alive(famous + launch, "vol24_d7", 7, 9, t) == (0.2, 20)
     assert build._share_alive(launch[:19], "vol24_d7", 7, 9, t) == (None, 19)  # too few yet
+
+
+def test_clone_series_and_ticker_names():
+    import classify
+    clones = [{"name": n} for n in ("Santa Inu", "SANTA INU 2.0", "santa_inu", "Santa Inu")]
+    assert classify.distinct_names(clones) == 1
+    assert classify.distinct_names(clones + [{"name": "Santa Claus Coin"}, {"name": "Rudolph"}]) == 3
+    assert classify.meta_name(["USFF Fund", "USFF Fund 2", "Usff fund"], {"USFF"}, ["x"]) == "Fund"
+    assert classify.meta_name(["Christmas Santa", "Santa Christmas Cat", "Bad Santa"], {"XMAS"}, ["x"]) == "Santa · Christmas"
+
+
+def test_rug_flag_when_liquidity_is_pulled():
+    import collect
+    peak, rug = collect.rug_check({"liq_peak": None, "liquidity_usd": 40000, "rugged_at": None}, 30000, 100)
+    assert (peak, rug) == (40000, None)
+    peak, rug = collect.rug_check({"liq_peak": 40000, "liquidity_usd": 30000, "rugged_at": None}, 2500, 200)
+    assert (peak, rug) == (40000, 200)
+    assert collect.rug_check({"liq_peak": 40000, "liquidity_usd": 900, "rugged_at": 200}, 50000, 300)[1] == 200  # stays flagged

@@ -92,3 +92,9 @@ details.more > summary { cursor: pointer; color: var(--muted); font-size: 14px; 
 details.more > summary::before { content: '▸ '; }
 details.more[open] > summary::before { content: '▾ '; }
 details.more > summary:hover { color: var(--text, #f0f0ea); }
+
+.tile .v.txt { font-size: 17px; overflow-wrap: normal; }
+.card.danger { margin-bottom: 12px; border-color: #7a3b1f; background: #241710; color: #ffd9c2; }
+.card.danger strong { color: var(--orange); }
+.table.sim .inner { min-width: 640px; }
+.table.sim .tr { grid-template-columns: 1fr 1.5fr 1fr .8fr 1.1fr; }

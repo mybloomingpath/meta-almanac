@@ -23,6 +23,7 @@ ASSIGN_T = {"minilm": 0.55, "hashing": 0.40}
 MERGE_T = {"minilm": 0.85, "hashing": 0.80}
 MIN_META_TOKENS = env_int("MIN_META_TOKENS", 5)
 MIN_META_LIQ = env_int("MIN_META_LIQUIDITY_USD", 50000)
+MIN_DISTINCT_NAMES = 3   # a new meta needs at least 3 differently named tokens
 VOTES_MIN = 3
 
 STOP = set((
@@ -66,6 +67,21 @@ def words(text: str) -> list[str]:
 
 def name_words(r: dict) -> list[str]:
     return words(f"{r.get('name') or ''} {r.get('symbol') or ''}")
+
+
+def distinct_names(rows: list[dict]) -> int:
+    """How many genuinely different names: 'Santa Inu', 'SANTA INU 2.0' and 'santa_inu' count once."""
+    return len({" ".join(w for w in words(r.get("name") or "") if not w.isdigit()) for r in rows} - {""})
+
+
+def meta_name(names: list[str], symbols: set[str], fallback: list[str]) -> str:
+    """Two most shared words from token names. Ticker-like words (a member's symbol, short, e.g. 'USFF')
+    are used only if nothing else repeats."""
+    nw = Counter(w for n in names for w in set(words(n)))
+    rep = [w for w, c in nw.most_common(12) if c >= 2]
+    plain = [w for w in rep if not (w.upper() in symbols and len(w) <= 5) and not w.isdigit()]
+    picks = (plain or rep)[:2] or fallback[:2]
+    return " · ".join(w.upper() if len(w) <= 3 else w.capitalize() for w in picks)
 
 
 def token_text(r: dict) -> str:
@@ -128,7 +144,7 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
     n_excluded = exclude_non_memes(db)
     rows = db.select_all(
         "SELECT address, name, symbol, description, links, pair_created_at, first_seen, liquidity_usd, "
-        "meta_id, meta_conf, meta_source, pinned, rejected_meta FROM tokens "
+        "meta_id, meta_conf, meta_source, pinned, rejected_meta, rugged_at FROM tokens "
         "WHERE name IS NOT NULL AND excluded = 0 AND COALESCE(pair_created_at, first_seen) > ? ORDER BY address", [t_now - 90 * 86400])
     tokens = {r["address"]: {**r, "_dirty": False} for r in rows}
     addrs = list(tokens)
@@ -194,7 +210,8 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
     assign_all()
 
     # 2) new metas from unassigned tokens (any age in the 90-day window, so the archive fills in too)
-    loose = [a for a, t in tokens.items() if not t["meta_id"] and not t["pinned"]]
+    # Rugged tokens never found a new meta (they can still join one that exists).
+    loose = [a for a, t in tokens.items() if not t["meta_id"] and not t["pinned"] and not t.get("rugged_at")]
     created = 0
     if len(loose) >= MIN_META_TOKENS:
         from sklearn.cluster import AgglomerativeClustering
@@ -205,6 +222,8 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
             liq = sum(tokens[a]["liquidity_usd"] or 0 for a in members)
             if len(members) < MIN_META_TOKENS or liq < MIN_META_LIQ:
                 continue
+            if distinct_names([tokens[a] for a in members]) < MIN_DISTINCT_NAMES:
+                continue  # one launch copied over and over (a clone series), not a narrative
             c = E[[idx[a] for a in members]].mean(0)
             c = c / (np.linalg.norm(c) or 1)
             top = Counter(w for a in members for w in set(words(token_text(tokens[a])))).most_common(3)
@@ -243,6 +262,18 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
     if merged:
         centroids_from_members()
 
+    # 3b) auto metas that turn out to be one launch cloned over and over are dissolved
+    by_m: dict[str, list[dict]] = defaultdict(list)
+    for t in tokens.values():
+        if t["meta_id"] in metas:
+            by_m[t["meta_id"]].append(t)
+    clones = [m for m, lst in by_m.items() if metas[m].get("source") != "dexscreener" and not any(t["pinned"] for t in lst)
+              and distinct_names(lst) < MIN_DISTINCT_NAMES]
+    for m in clones:
+        for t in by_m[m]:
+            t.update(meta_id=None, meta_conf=None, meta_source=None, _dirty=True)
+        metas.pop(m, None)
+
     # 4) names and keywords (TF-IDF over each meta's member words)
     members_by: dict[str, list[str]] = defaultdict(list)
     for a, t in tokens.items():
@@ -264,9 +295,8 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
         metas[m]["terms"] = [w for w, _ in top[:6]]
         if not metas[m].get("named"):
             # Name auto-metas from what the tokens are called, not from description boilerplate.
-            nw = Counter(w for a in members_by[m] for w in set(name_words(tokens[a])))
-            picks = [w for w, c in nw.most_common(6) if c >= 2][:2] or [w for w, _ in top[:2]]
-            metas[m]["name"] = " · ".join(w.upper() if len(w) <= 3 else w.capitalize() for w in picks)
+            mem = [tokens[a] for a in members_by[m]]
+            metas[m]["name"] = meta_name([t.get("name") or "" for t in mem], {(t.get("symbol") or "").upper() for t in mem}, [w for w, _ in top])
 
     # 5) persist
     dirty = [t for t in tokens.values() if t["_dirty"]]
@@ -274,6 +304,6 @@ def run(db: D1, embed: Embedder | None = None) -> dict:
                    [(t["address"], t["meta_id"], t["meta_conf"], t["meta_source"], t["pinned"], t["rejected_meta"]) for t in dirty])
     write_json(STATE_DIR / "metas.json", state | {"metas": metas, "updated_at": t_now})
     write_json(WEB_DATA / "keywords.json", {"threshold": 0.5, "metas": keywords})
-    out = {"tokens": len(tokens), "excluded": n_excluded, "metas": len(metas), "new_metas": created, "merged": merged, "vote_changes": n_votes, "updated_tokens": len(dirty)}
+    out = {"tokens": len(tokens), "excluded": n_excluded, "metas": len(metas), "new_metas": created, "merged": merged, "clone_series_dropped": len(clones), "vote_changes": n_votes, "updated_tokens": len(dirty)}
     log.info("classify: %s", out)
     return out

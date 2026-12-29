@@ -52,19 +52,31 @@ def discover(db: D1, http: Http, pages: int = 2) -> int:
     return len(rows)
 
 
+RUG_LEFT = 0.10  # liquidity below 10% of its peak = liquidity pulled ("rug")
+
+
+def rug_check(r: dict, liq: float, t: int) -> tuple[float, int | None]:
+    """Highest liquidity seen so far, and when the token was first seen with most of it gone."""
+    peak = max(r.get("liq_peak") or 0, r.get("liquidity_usd") or 0, liq)
+    rugged = r.get("rugged_at")
+    if rugged is None and peak >= MIN_LIQ and liq < RUG_LEFT * peak:
+        rugged = t
+    return peak, rugged
+
+
 def refresh(db: D1, http: Http) -> int:
     """DexScreener batch refresh (30 per call) for tokens up to 35 days old:
     best pair, name, links, liquidity, market cap, 24h volume; records d7/d30 volume."""
     t = now()
     toks = db.select_all(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id FROM tokens "
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at FROM tokens "
         "WHERE excluded = 0 AND COALESCE(pair_created_at, first_seen) > ? ORDER BY address", [t - 35 * 86400])
     # Tokens in a meta, whatever their age: the meta's nightly volume (its "wave") is built from them.
     toks += db.select_all(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id FROM tokens "
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at FROM tokens "
         "WHERE excluded = 0 AND meta_id IS NOT NULL ORDER BY address")
     toks += db.query(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id FROM tokens "
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at FROM tokens "
         "WHERE excluded = 0 AND vol24_d30 IS NULL AND COALESCE(pair_created_at, first_seen) BETWEEN ? AND ? LIMIT 3000",
         [t - 33 * 86400, t - 29 * 86400])
     # Young tokens and meta members every night; other 10-35 day olds every third night (keeps D1 writes low).
@@ -76,7 +88,7 @@ def refresh(db: D1, http: Http) -> int:
     by_chain: dict[str, list[dict]] = {}
     for r in toks:
         by_chain.setdefault(r["chain"], []).append(r)
-    updates = []
+    updates, gone = [], []
     for chain, lst in by_chain.items():
         seen = set()
         lst = [r for r in lst if not (r["address"] in seen or seen.add(r["address"]))]
@@ -94,20 +106,27 @@ def refresh(db: D1, http: Http) -> int:
             for r in batch:
                 p = best.get(r["address"])
                 if not p:
+                    # Every pool gone while the rest of the batch answered: liquidity was pulled.
+                    if pairs and r.get("rugged_at") is None and (r.get("liq_peak") or r.get("liquidity_usd") or 0) >= MIN_LIQ:
+                        gone.append((r["address"], 0.0, t))
                     continue
                 created = int((p.get("pairCreatedAt") or 0) / 1000) or r["pair_created_at"]
                 vol24 = float((p.get("volume") or {}).get("h24") or 0)
                 age_d = (t - (created or r["first_seen"])) / 86400
                 d7 = r["vol24_d7"] if r["vol24_d7"] is not None else (vol24 if 7 <= age_d < 9 else None)
                 d30 = r["vol24_d30"] if r["vol24_d30"] is not None else (vol24 if 30 <= age_d < 33 else None)
+                liq = float((p.get("liquidity") or {}).get("usd") or 0)
+                peak, rugged = rug_check(r, liq, t)
                 info = p.get("info") or {}
                 links = " ".join([w.get("url", "") for w in info.get("websites") or []] + [s.get("handle") or s.get("url", "") for s in info.get("socials") or []]).strip()
                 updates.append((r["address"], p.get("pairAddress"), (p.get("baseToken") or {}).get("name"), (p.get("baseToken") or {}).get("symbol"),
-                                links or None, created, float((p.get("liquidity") or {}).get("usd") or 0), p.get("marketCap") or p.get("fdv"), vol24, d7, d30, t, t))
+                                links or None, created, liq, p.get("marketCap") or p.get("fdv"), vol24, d7, d30, t, t, peak, rugged))
     db.update_many("tokens", "address",
-                   ["pair_address", "name", "symbol", "links", "pair_created_at", "liquidity_usd", "market_cap", "vol24", "vol24_d7", "vol24_d30", "enriched_at", "vol24_at"],
+                   ["pair_address", "name", "symbol", "links", "pair_created_at", "liquidity_usd", "market_cap", "vol24", "vol24_d7", "vol24_d30", "enriched_at", "vol24_at",
+                    "liq_peak", "rugged_at"],
                    updates)
-    log.info("refresh: updated %s of %s tokens", len(updates), len(toks))
+    db.update_many("tokens", "address", ["liquidity_usd", "rugged_at"], gone)
+    log.info("refresh: updated %s of %s tokens, %s with every pool gone (%s flagged as rugged so far)", len(updates), len(toks), len(gone), sum(1 for u in updates if u[-1]))
     return len(updates)
 
 

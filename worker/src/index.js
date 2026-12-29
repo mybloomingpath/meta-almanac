@@ -125,7 +125,9 @@ async function check(request, url, env, ctx) {
 
   const [data, stored] = await Promise.all([
     loadData(env),
-    env.DB.prepare('SELECT meta_id, meta_conf, pinned FROM tokens WHERE address = ?').bind(address).first(),
+    // The rug columns arrive with the next nightly run (its migration); until then, ask without them.
+    env.DB.prepare('SELECT meta_id, meta_conf, pinned, liquidity_usd, liq_peak, rugged_at FROM tokens WHERE address = ?').bind(address).first()
+      .catch(() => env.DB.prepare('SELECT meta_id, meta_conf, pinned, liquidity_usd FROM tokens WHERE address = ?').bind(address).first()),
   ]);
   const result = buildResult({ address, chain, pair, launch, candles, dailyCandles, nowSec: now, data, stored, window });
   result.note = candlesNote;
@@ -254,7 +256,7 @@ let dataMemo = null;
 async function loadData(env) {
   const base = (env.SITE_URL || '').replace(/\/$/, '');
   if (dataMemo && dataMemo.base === base && Date.now() - dataMemo.at < 10 * 60 * 1000) return dataMemo.data;
-  const names = ['metas', 'corridors', 'keywords', 'model'];
+  const names = ['metas', 'corridors', 'keywords', 'model', 'starts'];
   const parts = await Promise.all(names.map((n) => getJson(`${base}/data/${n}.json`, {}, 600).catch(() => null)));
   const data = Object.fromEntries(names.map((n, i) => [n, parts[i]]));
   dataMemo = { at: Date.now(), base, data };

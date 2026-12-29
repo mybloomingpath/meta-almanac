@@ -98,6 +98,46 @@ export function recentDailySeries(candles, nowSec) {
   return vol;
 }
 
+// Liquidity pulled ("rug"): now under 10% of the most the archive (or this check) has seen.
+export function rugInfo(stored, liquidityNow) {
+  const peak = Math.max((stored && stored.liq_peak) || 0, (stored && stored.liquidity_usd) || 0);
+  const now = liquidityNow || 0;
+  const pulled = !!(stored && stored.rugged_at) || (peak >= 10000 && now < 0.1 * peak);
+  return pulled ? { pulled: true, peakUsd: Math.round(peak), nowUsd: Math.round(now), since: (stored && stored.rugged_at) || null } : null;
+}
+
+// "Tokens that started like this one": nearest first-hours volume curves in the archive.
+// series: this token's hourly log10 volumes from launch; hours: how many of them to compare.
+export function similarStarts(starts, { address, series, hours, metaId, byId, nowSec, n = 5 }) {
+  const list = (starts && starts.tokens) || [];
+  const k = Math.min(hours, HOURS, series.length);
+  if (k < 6 || !list.length || !series.slice(0, k).some((v) => v > 0)) return null;
+  const scored = [];
+  for (const t of list) {
+    if (t.a === address || !t.h || t.h.length < k) continue;
+    if (nowSec - t.c < 5 * 86400) continue; // too young to know what happened next
+    let d = 0;
+    for (let i = 0; i < k; i++) d += Math.abs(series[i] - t.h[i] / 10);
+    d /= k;
+    if (metaId && t.m === metaId) d -= 0.15; // same narrative counts a little
+    scored.push([d, t]);
+  }
+  if (!scored.length) return null;
+  scored.sort((x, y) => x[0] - y[0]);
+  const rows = scored.slice(0, n).map(([, t]) => ({
+    address: t.a,
+    symbol: t.s,
+    meta: t.m && byId[t.m] ? byId[t.m].name : null,
+    peak24: t.p24,
+    peakHour: t.ph,
+    now24: t.v24,
+    status: t.st,
+    change: t.v24 != null && t.p24 > 0 ? Math.round((t.v24 / t.p24 - 1) * 100) / 100 : null,
+  }));
+  const collapsed = rows.filter((r) => r.status === 'rugged' || (r.change != null && r.change <= -0.9)).length;
+  return { hours: k, basis: starts.basis, rows, collapsed };
+}
+
 // One plain-language answer to "is it early or late?", whatever the token's age.
 //   key: too_early | before | in_window | after
 export function verdict({ ageH, stage, daily, tokenPeakWindowH, hourlyHasData }) {
@@ -306,6 +346,8 @@ export function buildResult({ address, chain, pair, launch, candles, dailyCandle
       conf: metaConf, source: metaSource,
     } : null,
     stage,
+    rug: rugInfo(stored, pair.liquidity && pair.liquidity.usd),
+    similar: window === 'recent' ? null : similarStarts(data.starts, { address, series: vol.map(log1p10), hours: Math.min(ageH, HOURS), metaId: meta ? meta.id : null, byId, nowSec }),
     verdict: verdict({ ageH, stage, daily, tokenPeakWindowH: meta ? (meta.token_peak_window || (data.metas.token_peak_window || null)) : ((data.metas && data.metas.token_peak_window) || null), hourlyHasData: hasData }),
     position,
     daily: daily ? (({ raw, ...rest }) => rest)(daily) : null,

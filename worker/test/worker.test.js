@@ -339,3 +339,25 @@ test('tokens past 180 days get the last 30 days in daily candles', async () => {
   assert.equal(v[29], 500);
   assert.equal(v[0], 7);
 });
+
+test('similar starts: nearest launch curves with what happened next', async () => {
+  const { similarStarts, rugInfo } = await import('../src/lib.js');
+  const curve = (peak, at) => Array.from({ length: 72 }, (_, i) => Math.max(0, Math.round((peak - Math.abs(i - at) / 6) * 10)));
+  const starts = { basis: 'launch cohort', tokens: [
+    { a: 'A', s: 'AAA', m: 'm1', c: NOW - 20 * 86400, h: curve(5, 6), p24: 900000, ph: 6, v24: 20000, st: 'trading' },
+    { a: 'B', s: 'BBB', m: null, c: NOW - 20 * 86400, h: curve(5.1, 7), p24: 800000, ph: 7, v24: null, st: 'rugged' },
+    { a: 'C', s: 'CCC', m: null, c: NOW - 20 * 86400, h: curve(2, 40), p24: 3000, ph: 40, v24: 10, st: 'dead' },
+    { a: 'D', s: 'DDD', m: null, c: NOW - 86400, h: curve(5, 6), p24: 1, ph: 6, v24: 1, st: 'trading' }, // too young
+    { a: 'ME', s: 'ME', m: null, c: NOW - 20 * 86400, h: curve(5, 6), p24: 1, ph: 1, v24: 1, st: 'trading' },
+  ] };
+  const series = curve(5, 6).map((v) => v / 10);
+  const r = similarStarts(starts, { address: 'ME', series, hours: 12, metaId: 'm1', byId: { m1: { name: 'Frogs' } }, nowSec: NOW, n: 2 });
+  assert.deepEqual(r.rows.map((x) => x.symbol), ['AAA', 'BBB']);
+  assert.equal(r.rows[0].meta, 'Frogs');
+  assert.equal(r.rows[0].change, -0.98);
+  assert.equal(r.collapsed, 2);
+  assert.equal(similarStarts(starts, { address: 'X', series, hours: 3, byId: {}, nowSec: NOW }), null); // too few hours
+  assert.equal(rugInfo({ liq_peak: 50000 }, 40000), null);
+  assert.deepEqual(rugInfo({ liq_peak: 50000 }, 2000), { pulled: true, peakUsd: 50000, nowUsd: 2000, since: null });
+  assert.ok(rugInfo({ rugged_at: 5 }, 90000).pulled);
+});

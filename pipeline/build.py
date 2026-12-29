@@ -95,6 +95,33 @@ def _share_alive(members: list[dict], col: str, day_i: int, min_age_d: int, t: i
     return (round(alive / known, 3), known) if known >= ALIVE_MIN else (None, known)
 
 
+STARTS_COHORT_MIN = 50  # examples only from tokens found at launch once there are this many
+
+
+def similar_starts(toks: list[dict], t: int) -> dict:
+    """Compact first-72-hour volume curves (log10, x10, ints) plus what happened next,
+    for the check page's "Tokens that started like this one"."""
+    with_h = [r for r in toks if r["hourly"] and max(r["hourly"][:HOURS]) > 0]
+    young = [r for r in with_h if r["young"]]
+    pool = young if len(young) >= STARTS_COHORT_MIN else with_h
+    rows = []
+    for r in pool:
+        h = r["hourly"][:HOURS]
+        roll = [sum(h[i:i + 24]) for i in range(max(1, len(h) - 23))]
+        peak24 = max(roll)
+        peak_h = int(np.argmax(h))
+        fresh = (r["vol24_at"] or 0) > t - FRESH_S
+        now24 = r["vol24"] if fresh else None
+        status = "rugged" if r["rugged_at"] else ("unknown" if now24 is None else ("dead" if now24 < ALIVE_USD else "trading"))
+        rows.append({
+            "a": r["address"], "s": (r.get("symbol") or "")[:20], "m": r["meta_id"],
+            "c": r["pair_created_at"] or r["first_seen"],
+            "h": [int(round(log1p10(v) * 10)) for v in h],
+            "p24": round(peak24), "ph": peak_h, "v24": None if now24 is None else round(now24), "st": status,
+        })
+    return {"generated_at": t, "basis": "launch cohort" if pool is young else "all tracked tokens", "tokens": rows}
+
+
 def run(db: D1) -> dict:
     t = now()
     record_meta_daily(db)
@@ -104,8 +131,8 @@ def run(db: D1) -> dict:
     extra = {k: {"source": v.get("source", "auto"), "description": v.get("description") or None} for k, v in state["metas"].items()}
 
     toks = db.select_all(
-        "SELECT t.address, t.meta_id, t.meta_conf, t.pinned, t.pair_created_at, t.first_seen, t.source, t.vol24, t.vol24_at, "
-        "t.vol24_d7, t.vol24_d30, t.liquidity_usd, s.hourly, s.daily FROM tokens t LEFT JOIN series s ON s.address = t.address "
+        "SELECT t.address, t.symbol, t.name, t.meta_id, t.meta_conf, t.pinned, t.pair_created_at, t.first_seen, t.source, t.vol24, t.vol24_at, "
+        "t.vol24_d7, t.vol24_d30, t.liquidity_usd, t.rugged_at, s.hourly, s.daily FROM tokens t LEFT JOIN series s ON s.address = t.address "
         "WHERE t.excluded = 0 AND (t.meta_id IS NOT NULL OR s.hourly IS NOT NULL) ORDER BY t.address")
     md = db.select_all("SELECT meta_id, day, vol FROM meta_daily ORDER BY meta_id, day")
     daily_rec: dict[str, dict[str, float]] = defaultdict(dict)
@@ -124,11 +151,13 @@ def run(db: D1) -> dict:
         # found within 2 days of launch, before anyone knew whether it would survive
         young_found = r["source"] == "discovery" and r["first_seen"] - created < 2 * 86400
         r["young"] = young_found
-        if r["hourly"]:
+        if r["rugged_at"]:
+            pass  # liquidity pulled: its chart says nothing about how real launches behave
+        elif r["hourly"]:
             all_hourly.append(r["hourly"])
             if young_found:
                 cohort_hourly.append(r["hourly"])
-        if r["daily"]:
+        if r["daily"] and not r["rugged_at"]:
             all_daily.append(r["daily"])
             if young_found:
                 cohort_daily.append(r["daily"])
@@ -168,12 +197,12 @@ def run(db: D1) -> dict:
         first = min((m["pair_created_at"] or m["first_seen"]) for m in members)
         age_days = (t - first) / 86400
         long_running = age_days > LONG_RUNNING_DAYS
-        hourly = [m["hourly"] for m in members if m["hourly"]]
+        hourly = [m["hourly"] for m in members if m["hourly"] and not m["rugged_at"]]
         c = corridor(hourly)
         if c:
             c.update(basis="this meta", preliminary=len(hourly) < COHORT_MIN)
             corridors["metas"][mid] = c
-        dailies = [m["daily"] for m in members if m["daily"]]
+        dailies = [m["daily"] for m in members if m["daily"] and not m["rugged_at"]]
         cd = corridor(dailies, DAYS)
         if cd:
             cd.update(basis="this meta", preliminary=len(dailies) < COHORT_MIN)
@@ -248,6 +277,15 @@ def run(db: D1) -> dict:
     wave_order = {"Revival": 0, "Steady": 1, None: 2, "Fading": 3}
     metas_out.sort(key=lambda m: (order[m["stage"]], wave_order.get(m["wave"], 2), -m["vol24"], -m["tokens"]))
     n_tracked = db.select_all("SELECT COUNT(*) AS n FROM tokens WHERE excluded = 0")[0]["n"]
+    n_unsorted = db.select_all("SELECT COUNT(*) AS n FROM tokens WHERE excluded = 0 AND meta_id IS NULL")[0]["n"]
+    # How many launches had their liquidity pulled: only tokens found at launch, at least 2 days old.
+    fate = db.select_all(
+        "SELECT COUNT(*) AS n, SUM(CASE WHEN rugged_at IS NOT NULL THEN 1 ELSE 0 END) AS rugged FROM tokens "
+        "WHERE excluded = 0 AND source = 'discovery' AND first_seen - COALESCE(pair_created_at, first_seen) < 172800 "
+        "AND COALESCE(pair_created_at, first_seen) < ?", [t - 2 * 86400])[0]
+    n_fate = fate["n"] or 0
+    rug_share = round((fate["rugged"] or 0) / n_fate, 3) if n_fate >= ALIVE_MIN else None
+    write_json(WEB_DATA / "starts.json", similar_starts(toks, t))
     g_alive7, g_n7 = _share_alive(toks, "vol24_d7", 7, 9, t)
     out = {
         "generated_at": t,
@@ -256,6 +294,8 @@ def run(db: D1) -> dict:
         "token_peak_window_days": peak_window(cohort_daily if use_cohort_d else all_daily, DAYS),
         "tracked_tokens": n_tracked,
         "alive7": g_alive7, "alive7_n": g_n7,
+        "unsorted_tokens": n_unsorted,
+        "rugged_share": rug_share, "rugged_n": n_fate,
         "metas": metas_out,
     }
     write_json(WEB_DATA / "metas.json", out)

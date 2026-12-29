@@ -25,7 +25,8 @@
   }
   // Render a view; null/false entries (optional blocks) are skipped.
   const show = (...nodes) => app.replaceChildren(...nodes.flat().filter((x) => x != null && x !== false));
-  const tile = (k, v) => h('div', { class: 'card tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v));
+  // Words in a number tile (e.g. "collecting…") get a smaller font so they never break mid-word.
+  const tile = (k, v) => h('div', { class: 'card tile' }, h('div', { class: 'k' }, k), h('div', { class: /[a-z]{6,}/i.test(v) ? 'v txt' : 'v' }, v));
   const badge = (txt, key) => h('span', { class: `badge st-${key || txt}` }, txt);
 
   // ---------- formatting ----------
@@ -203,6 +204,30 @@
         + (c && c.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived, so “typical” may look stronger than a real launch.' : '')));
   }
 
+  const STATUS = { rugged: ['rugged', 'st-post_peak'], dead: ['stopped trading', 'st-Dead'], trading: ['still trading', 'st-Early'], unknown: ['not tracked now', 'st-Dead'] };
+  function similarBlock(sim) {
+    const unit = sim.hours >= 48 ? `first ${Math.round(sim.hours / 24)} days` : `first ${sim.hours} hours`;
+    const n = sim.rows.length;
+    return h('div', { class: 'card', style: 'margin-top:12px' },
+      h('h2', { style: 'margin:0' }, 'Tokens that started like this one'),
+      h('p', { class: 'muted small', style: 'margin:6px 0 12px' }, `Closest volume curves in their ${unit}${sim.basis === 'launch cohort' ? ', among tokens the archive found at launch' : ''}. What happened next:`),
+      h('div', { class: 'table sim' }, h('div', { class: 'inner' },
+        h('div', { class: 'tr head' }, ...['Token', 'Now', 'Best 24h volume', 'Busiest hour', 'Meta'].map((x) => h('span', {}, x))),
+        ...sim.rows.map((x) => {
+          let [label, cls] = STATUS[x.status] || STATUS.unknown;
+          if (x.status === 'trading' && (x.change == null || x.change <= -0.5)) cls = '';  // trading, but far below its launch
+          const now = x.change != null && x.status !== 'rugged' ? `${x.change > 0 ? '+' : ''}${Math.round(x.change * 100)}% · ${label}` : label;
+          return h('a', { class: 'tr', href: `#/token/${x.address}` },
+            h('strong', {}, x.symbol ? `$${x.symbol}` : x.address.slice(0, 6) + '…'),
+            h('span', { class: `mono ${cls}` }, now),
+            h('span', { class: 'mono' }, usd(x.peak24)),
+            h('span', { class: 'mono' }, `hour ${x.peakHour}`),
+            h('span', { class: 'muted' }, x.meta || '—'));
+        }))),
+      h('p', { style: 'margin:12px 0 0' }, h('strong', {}, `${sim.collapsed} of ${n}`), ` lost 90% or more of their volume or had their liquidity pulled.`),
+      h('p', { class: 'muted small', style: 'margin:4px 0 0' }, '“Now” compares the latest 24h volume with the best 24 hours of the launch. Past tokens, not a forecast.'));
+  }
+
   function renderResult(r) {
     const m = r.meta;
     const v = r.verdict || { key: 'too_early', label: 'Too early to tell', why: '' };
@@ -214,8 +239,13 @@
     frag.append(h('div', { class: 'tokhead' },
       r.imageUrl ? h('img', { src: r.imageUrl, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : null,
       h('span', { class: 'nm' }, r.symbol ? `$${r.symbol}` : r.name || 'Token'),
-      badge(v.label, VERDICT_STYLE[v.key]),
+      r.rug ? badge('Liquidity pulled', 'post_peak') : badge(v.label, VERDICT_STYLE[v.key]),
       h('span', { class: 'muted small' }, m ? `meta: ${m.name} · ${m.curated ? 'curated by DexScreener' : `${m.source}${m.conf ? ` · ${pct(m.conf)} match` : ''}`}` : 'meta: not matched yet')));
+    if (r.rug) {
+      frag.append(h('div', { class: 'card danger' },
+        h('strong', {}, '⚠ Liquidity pulled'),
+        h('p', { style: 'margin:6px 0 0' }, `Liquidity is ${usd(r.rug.nowUsd)}, down from ${usd(r.rug.peakUsd)} at its highest. Most of the money that made it tradable was removed — the usual sign of a rug. The charts below show history, not a live opportunity.`)));
+    }
     frag.append(h('div', { class: 'grid g4' },
       tile('Age', ageText(r.ageH)), tile('Market cap', usd(r.marketCap)), tile('Liquidity', usd(r.liquidityUsd)), tile('24h volume', usd(r.vol24))));
 
@@ -267,6 +297,8 @@
     if (!live && !recent && dd && (r.series || []).some((x) => x > 0)) {
       frag.append(h('details', { class: 'more' }, h('summary', {}, 'Show launch details: first 3 days, hour by hour'), hourly()));
     }
+
+    if (r.similar && r.similar.rows.length) frag.append(similarBlock(r.similar));
 
     const why = [v.why];
     if (r.position) why.push(`Right now its hourly volume is ${r.position} of similar tokens at the same age.`);
@@ -358,9 +390,16 @@
         tile('Tokens still trading at day 7', a7),
         tile('Metas in the archive', String(metas.length)),
         tile('Tokens tracked', d && d.tracked_tokens != null ? d.tracked_tokens.toLocaleString('en-US') : '—')),
+      fateLine(d),
       h('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;margin-top:32px' },
         [['all', 'All'], ['active', 'Active'], ['early', 'New or reviving'], ['dead', 'Dead or fading']].map(([id, label]) => h('a', { class: `pill ${filter === id ? 'on' : ''}`, href: `#/metas/${id}` }, label))),
-      metas.length
+      metas.length && !metas.some(keep)
+        ? h('div', { class: 'warn' }, {
+            dead: 'No metas have died or started fading yet — the archive is still young. Long-running metas get a wave (Revival, Steady, Fading) after 8 nightly readings.',
+            early: 'No new or reviving metas right now.',
+            active: 'No active metas right now.',
+          }[filter] || 'Nothing here yet.')
+        : metas.length
         ? h('div', { class: 'table' }, h('div', { class: 'inner' },
             h('div', { class: 'tr head' }, ...['Meta', 'Stage', 'Tokens', 'Alive day 7', 'Peak', 'Lifespan', 'Grouping'].map((x) => h('span', {}, x))),
             metas.filter(keep).map((m) => h('a', { class: 'tr', href: `#/meta/${m.id}` },
@@ -370,6 +409,15 @@
               h('span', { class: 'mono' }, lifeCell(m)),
               h('span', { class: 'mono muted' }, matchCell(m))))))
         : h('div', { class: 'warn' }, 'The archive is filling up. Metas appear after the first nightly runs, once enough tokens with history are collected.'));
+  }
+
+  // One line under the tiles: how many tokens have no meta yet and how many launches were rugged.
+  function fateLine(d) {
+    if (!d) return null;
+    const bits = [];
+    if (d.unsorted_tokens != null) bits.push(`${d.unsorted_tokens.toLocaleString('en-US')} tracked tokens are not in any meta yet: most memecoins are one-offs, and a meta forms only when a theme repeats.`);
+    if (d.rugged_share != null) bits.push(`Of ${d.rugged_n.toLocaleString('en-US')} tokens found at launch, ${pct(d.rugged_share)} later had their liquidity pulled (a “rug”).`);
+    return bits.length ? h('p', { class: 'muted small', style: 'margin:14px 0 0' }, bits.join(' ')) : null;
   }
 
   async function viewMeta(id) {
