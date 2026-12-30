@@ -130,7 +130,7 @@ test('tokens 3-175 days old: first 72 hours are requested and stage says so', as
     const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
     if (u.includes('dexscreener')) return ok([{ chainId: 'solana', pairAddress: 'P', baseToken: { name: 'Old', symbol: 'OLD' }, liquidity: { usd: 1e6 }, pairCreatedAt: created * 1000 }]);
     if (u.includes('/ohlcv/day')) { dayUrl = u; const d0 = created - (created % 86400); return ok({ data: { attributes: { ohlcv_list: [[d0, 1, 1, 1, 1, 50000], [d0 + 3 * 86400, 1, 1, 1, 1, 900000], [d0 + 29 * 86400, 1, 1, 1, 1, 2000]] } } }); }
-    if (u.includes('geckoterminal')) { gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [[created + 5 * 3600, 1, 1, 1, 1, 900], [created + 2 * 3600, 1, 1, 1, 1, 100]] } } }); }
+    if (u.includes('geckoterminal')) { if (u.includes('/ohlcv/hour')) gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [[created + 5 * 3600, 1, 1, 1, 1, 900], [created + 2 * 3600, 1, 1, 1, 1, 100]] } } }); }
     return old(url);
   };
   let dayUrl = '';
@@ -158,7 +158,7 @@ test('tokens older than the free 180-day window: last 72 hours, no corridor', as
     const u = String(url);
     const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
     if (u.includes('dexscreener')) return ok([{ chainId: 'solana', pairAddress: 'MAIN', baseToken: { name: 'Old', symbol: 'OLD' }, liquidity: { usd: 1e5 }, pairCreatedAt: created * 1000 }]);
-    if (u.includes('geckoterminal')) { gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [[NOW - 3600, 1, 1, 1, 1, 500], [NOW - 70 * 3600, 1, 1, 1, 1, 50], [NOW - 90 * 3600, 1, 1, 1, 1, 9]] } } }); }
+    if (u.includes('geckoterminal')) { if (u.includes('/ohlcv/hour')) gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [[NOW - 3600, 1, 1, 1, 1, 500], [NOW - 70 * 3600, 1, 1, 1, 1, 50], [NOW - 90 * 3600, 1, 1, 1, 1, 9]] } } }); }
     return old(url);
   };
   const r = await (await worker.fetch(req(`/api/check?address=${SOL}`), env(), ctx)).json();
@@ -191,7 +191,7 @@ test('age and launch chart come from the earliest pool, prices from the most liq
       { chainId: 'solana', pairAddress: 'BIG', baseToken: { name: 'S', symbol: 'S' }, liquidity: { usd: 135000 }, marketCap: 1.1e6, pairCreatedAt: later * 1000 },
       { chainId: 'solana', pairAddress: 'OG', dexId: 'raydium', baseToken: { name: 'S', symbol: 'S' }, liquidity: { usd: 50 }, pairCreatedAt: first * 1000 },
     ]);
-    if (u.includes('geckoterminal')) { gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [] } } }); }
+    if (u.includes('geckoterminal')) { if (u.includes('/ohlcv/hour')) gtUrl = u; return ok({ data: { attributes: { ohlcv_list: [] } } }); }
     return old(url);
   };
   const r = await (await worker.fetch(req(`/api/check?address=${SOL}`), env(), ctx)).json();
@@ -431,4 +431,41 @@ test('watch list catches a thin launch that takes off; hourly run reads trends',
   e.DB.raw.prepare("INSERT INTO watch (address, first_seen, last_check) VALUES ('Old', ?, ?)").run(NOW - 90000, NOW - 90000);
   await discover(e, NOW + 1200, { hourly: false });
   assert.equal(e.DB.raw.prepare("SELECT COUNT(*) n FROM watch WHERE address = 'Old'").get().n, 0);
+});
+
+test('holders and token rights from GeckoTerminal token info', async () => {
+  const { parseHolders } = await import('../src/index.js');
+  const info = (attrs) => ({ data: { attributes: attrs } });
+  const x = parseHolders(info({ holders: { count: 181, distribution_percentage: { top_10: '58.0709', '11_20': '12.98' }, last_updated: '2026-01-06T04:45:07Z' }, mint_authority: 'no', freeze_authority: 'no', is_honeypot: 'unknown' }));
+  assert.deepEqual(x, { count: 181, top10: 58.1, mint: 'none', freeze: 'none', honeypot: null, updatedAt: '2026-01-06T04:45:07Z' });
+  const y = parseHolders(info({ holders: {}, mint_authority: 'yes', freeze_authority: null, is_honeypot: true }));
+  assert.equal(y.mint, 'active');
+  assert.equal(y.freeze, null);
+  assert.equal(y.honeypot, true);
+  assert.equal(parseHolders(info({})), null);
+  assert.equal(parseHolders(null), null);
+});
+
+test('token info refused: browser sends it, server keeps its own candles', async () => {
+  const e = env();
+  const ADDR = 'Hodx111111111111111111111111111111111pump';
+  let infoDown = true, hourCalls = 0;
+  const pair = { chainId: 'solana', pairAddress: 'PH', baseToken: { address: ADDR, name: 'Hodl', symbol: 'HODL' }, liquidity: { usd: 50000 }, volume: { h24: 9000 }, pairCreatedAt: (NOW - 3600 * 5) * 1000 };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('dexscreener')) return ok([pair]);
+    if (u.endsWith('/info')) return infoDown ? new Response('slow', { status: 429 }) : ok({});
+    if (u.includes('/ohlcv/hour')) { hourCalls++; return ok({ data: { attributes: { ohlcv_list: [[NOW - 3600 * 4, 1, 1, 1, 1, 500]] } } }); }
+    for (const n of Object.keys(siteData)) if (u.endsWith(`/data/${n}.json`)) return ok(siteData[n]);
+    return new Response('', { status: 404 });
+  };
+  const get = await (await worker.fetch(new Request(`https://api/api/check?address=${ADDR}`, { headers: { 'cf-connecting-ip': '8.8.1.1' } }), e, ctx)).json();
+  assert.equal(get.holders, null, JSON.stringify(get).slice(0, 300));
+  assert.ok(get.infoUrl.endsWith(`/tokens/${ADDR}/info`));
+  const tokenInfo = { data: { attributes: { holders: { count: 420, distribution_percentage: { top_10: '71.2' } }, mint_authority: 'no', freeze_authority: 'no' } } };
+  const post = await (await worker.fetch(new Request('https://api/api/check', { method: 'POST', headers: { 'cf-connecting-ip': '8.8.1.2', 'content-type': 'application/json' }, body: JSON.stringify({ address: ADDR, tokenInfo }) }), e, ctx)).json();
+  assert.deepEqual([post.holders.count, post.holders.top10, post.holders.mint], [420, 71.2, 'none']);
+  assert.ok(post.series.some((v) => v > 0), 'hourly candles fetched by the server again');
+  assert.equal(hourCalls, 2);
 });

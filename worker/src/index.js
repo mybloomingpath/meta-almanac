@@ -112,28 +112,33 @@ async function check(request, url, env, ctx) {
     ? `${GT}/networks/${chain}/pools/${launch.pairAddress}/ohlcv/day?aggregate=1&limit=${DAYS + 1}&currency=usd&before_timestamp=${createdAt - (createdAt % 86400) + (DAYS + 1) * 86400}`
     : window === 'recent' ? `${GT}/networks/${chain}/pools/${pair.pairAddress}/ohlcv/day?aggregate=1&limit=${DAYS + 1}&currency=usd` : null;
   const ohlcv = (gt) => (gt && gt.data && gt.data.attributes && gt.data.attributes.ohlcv_list) || [];
+  // Holders and token rights (GeckoTerminal token info, free); cached 30 min per token.
+  const infoUrl = `${GT}/networks/${chain}/tokens/${address}/info`;
+  let holders = null;
+  let infoFailed = false;
   let candles = [];
   let dailyCandles = null;
   let candlesNote = null;
   let dailyFailed = false;
-  if (body) {
-    candles = cleanCandles(body.candles);
-    dailyCandles = dailyUrl && body.dailyCandles ? cleanCandles(body.dailyCandles) : null;
-  } else {
-    const [h, d] = await Promise.allSettled([
-      getJson(candlesUrl, { accept: 'application/json' }),
-      dailyUrl ? getJson(dailyUrl, { accept: 'application/json' }) : Promise.resolve(null),
-    ]);
-    if (h.status === 'fulfilled') candles = ohlcv(h.value);
-    else {
-      console.log('geckoterminal hourly failed', h.reason && h.reason.message);
-      candlesNote = `Volume history is temporarily unavailable (data provider: ${(h.reason && h.reason.status) || 'error'}). Try again in a minute.`;
-    }
-    if (dailyUrl) {
-      if (d.status === 'fulfilled') dailyCandles = ohlcv(d.value);
-      else dailyFailed = true;
-    }
+  // Each piece comes from the visitor's browser if it sent one (our server was refused), else we fetch it.
+  const b = body || {};
+  const [h, d, info] = await Promise.allSettled([
+    Array.isArray(b.candles) ? Promise.resolve({ clean: cleanCandles(b.candles) }) : getJson(candlesUrl, { accept: 'application/json' }),
+    !dailyUrl ? Promise.resolve(null) : Array.isArray(b.dailyCandles) ? Promise.resolve({ clean: cleanCandles(b.dailyCandles) }) : getJson(dailyUrl, { accept: 'application/json' }),
+    b.tokenInfo ? Promise.resolve(b.tokenInfo) : getJson(infoUrl, { accept: 'application/json' }, 1800),
+  ]);
+  const pick = (v) => (v && v.clean ? v.clean : ohlcv(v));
+  if (h.status === 'fulfilled') candles = pick(h.value);
+  else {
+    console.log('geckoterminal hourly failed', h.reason && h.reason.message);
+    candlesNote = `Volume history is temporarily unavailable (data provider: ${(h.reason && h.reason.status) || 'error'}). Try again in a minute.`;
   }
+  if (dailyUrl) {
+    if (d.status === 'fulfilled') dailyCandles = pick(d.value);
+    else dailyFailed = true;
+  }
+  if (info.status === 'fulfilled') holders = parseHolders(info.value);
+  else infoFailed = true;
 
   const [data, stored] = await Promise.all([
     loadData(env),
@@ -143,13 +148,15 @@ async function check(request, url, env, ctx) {
   ]);
   const result = buildResult({ address, chain, pair, launch, candles, dailyCandles, nowSec: now, data, stored, window });
   result.note = candlesNote;
+  result.holders = holders;
+  if (infoFailed) result.infoUrl = infoUrl;
   // The browser can fetch what the provider refused us, with its own limit, and send it back.
   if (candlesNote || dailyFailed) result.candlesUrl = candlesUrl;
   if (dailyFailed || (candlesNote && dailyUrl)) result.dailyUrl = dailyUrl;
 
   if (!body) ctx.waitUntil(logCheck(env, address, chain, ipHash, now, pair));
   const res = json(result);
-  if (!candlesNote && !dailyFailed && !body) {
+  if (!candlesNote && !dailyFailed && !infoFailed && !body) {
     const toCache = res.clone();
     toCache.headers.set('Cache-Control', `public, max-age=${CHECK_CACHE_S}`);
     ctx.waitUntil(cache.put(cacheKey, toCache));
@@ -273,6 +280,26 @@ async function loadData(env) {
   const data = Object.fromEntries(names.map((n, i) => [n, parts[i]]));
   dataMemo = { at: Date.now(), base, data };
   return data;
+}
+
+// Holder count, top-10 share and token rights from GeckoTerminal's token info.
+// mint/freeze: 'no' = the right was given up (good); any other text = someone still holds it; null = unknown.
+export function parseHolders(gt) {
+  const a = gt && gt.data && gt.data.attributes;
+  if (!a) return null;
+  const hd = a.holders || {};
+  const dist = hd.distribution_percentage || {};
+  const num = (x) => (x == null || x === '' || !Number.isFinite(Number(x)) ? null : Math.round(Number(x) * 10) / 10);
+  const right = (x) => (x == null ? null : String(x).toLowerCase() === 'no' ? 'none' : 'active');
+  const out = {
+    count: Number.isFinite(Number(hd.count)) ? Number(hd.count) : null,
+    top10: num(dist.top_10),
+    mint: right(a.mint_authority),
+    freeze: right(a.freeze_authority),
+    honeypot: a.is_honeypot === true ? true : a.is_honeypot === false ? false : null,
+    updatedAt: typeof hd.last_updated === 'string' ? hd.last_updated.slice(0, 30) : null,
+  };
+  return out.count == null && out.top10 == null && out.mint == null && out.freeze == null ? null : out;
 }
 
 // Pairs the visitor's browser fetched from DexScreener: keep only well-formed pairs of this token.

@@ -169,7 +169,7 @@
     first
       .then(async (r) => {
         out.replaceChildren(renderResult(r));
-        if (!r.candlesUrl) return;
+        if (!r.candlesUrl && !r.infoUrl) return;
         // The data provider limited our server; fetch the history from this browser instead.
         const grab = async (url) => {
           if (!url) return null;
@@ -178,10 +178,17 @@
           const body = await gt.json();
           return (body && body.data && body.data.attributes && body.data.attributes.ohlcv_list) || [];
         };
+        const grabInfo = async (url) => {
+          if (!url) return null;
+          const gt = await fetch(url, { headers: { accept: 'application/json' } });
+          return gt.ok ? gt.json() : null;
+        };
         try {
-          const [candles, dailyCandles] = await Promise.all([grab(r.candlesUrl), grab(r.dailyUrl).catch(() => null)]);
-          if (!candles) return;
-          const r2 = await api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: r.address, candles, dailyCandles, pairs: browserPairs }) });
+          const [candles, dailyCandles, tokenInfo] = await Promise.all([
+            r.candlesUrl ? grab(r.candlesUrl) : Promise.resolve(null), grab(r.dailyUrl).catch(() => null), grabInfo(r.infoUrl).catch(() => null)]);
+          if (r.candlesUrl && !candles) return;
+          if (!r.candlesUrl && !tokenInfo) return;
+          const r2 = await api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: r.address, candles: candles || undefined, dailyCandles, tokenInfo: tokenInfo || undefined, pairs: browserPairs }) });
           out.replaceChildren(renderResult(r2));
         } catch (e) { /* keep the first result and its note */ }
       })
@@ -214,6 +221,31 @@
       h('div', { class: 'scale' }, h('span', {}, left), h('span', { class: 'mid', style: 'color:var(--amber)' }, mid || ''), h('span', {}, right)),
       h('p', { class: 'muted small', style: 'margin:8px 0 0' }, `USD volume per ${unit}, log scale.` + (foot ? ' ' + foot : '')
         + (c && c.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived, so “typical” may look stronger than a real launch.' : '')));
+  }
+
+  // Holders and token rights: who owns the supply, and whether the creator kept control.
+  function holdersCard(x) {
+    if (!x) return h('div', { class: 'card hold' }, h('span', { class: 'muted small' }, 'Holder data is not available for this token right now.'));
+    const item = (label, value, tone, tip) => h('div', { class: `hi ${tone ? 't-' + tone : ''}` }, h('div', { class: 'k' }, label), h('div', { class: 'v' }, value), tip ? h('div', { class: 'tip' }, tip) : null);
+    const t10 = x.top10;
+    const t10tone = t10 == null ? '' : t10 >= 50 ? 'bad' : t10 >= 30 ? 'warn' : 'good';
+    const t10tip = t10 == null ? null : t10 >= 50 ? 'Very concentrated: a few wallets can crash the price.' : t10 >= 30 ? 'Fairly concentrated.' : 'Widely spread.';
+    const right = (v, yes, no) => (v == null ? ['unknown', ''] : v === 'none' ? [no, 'good'] : [yes, 'bad']);
+    const [mintTxt, mintTone] = right(x.mint, 'creator can mint more', 'revoked ✓');
+    const [frzTxt, frzTone] = right(x.freeze, 'creator can freeze wallets', 'none ✓');
+    return h('div', { class: 'card hold' },
+      h('div', { class: 'row', style: 'display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap' },
+        h('strong', {}, 'Holders and token rights'),
+        h('span', { class: 'muted small' }, 'from GeckoTerminal' + (x.updatedAt && Date.parse(x.updatedAt) ? ` · updated ${ago(Date.parse(x.updatedAt) / 1000)}` : ''))),
+      h('div', { class: 'hgrid' },
+        item('Holders', x.count == null ? '—' : x.count.toLocaleString('en-US'), x.count != null && x.count < 100 ? 'warn' : '', x.count != null && x.count < 100 ? 'Very few holders.' : null),
+        item('Top 10 hold', t10 == null ? '—' : `${t10}%`, t10tone, t10tip),
+        item('Mint authority', mintTxt, mintTone),
+        item('Freeze authority', frzTxt, frzTone),
+        x.honeypot === true ? item('Honeypot check', 'cannot sell ✗', 'bad') : null),
+      h('p', { class: 'muted small', style: 'margin:10px 0 0' }, '“Top 10” counts every wallet, including the liquidity pool and exchanges, so it can look higher than what insiders really hold. Check the wallets on ',
+        h('a', { href: `https://app.bubblemaps.io/sol/token/${encodeURIComponent(x.address || '')}`, target: '_blank', rel: 'noopener' }, 'Bubblemaps'), ' or ',
+        h('a', { href: `https://rugcheck.xyz/tokens/${encodeURIComponent(x.address || '')}`, target: '_blank', rel: 'noopener' }, 'RugCheck'), '.'));
   }
 
   // "Now" column: the latest 24h volume and how far it is from the token's best 24 hours.
@@ -270,6 +302,7 @@
     }
     frag.append(h('div', { class: 'grid g4' },
       tile('Age', ageText(r.ageH)), tile('Market cap', usd(r.marketCap)), tile('Liquidity', usd(r.liquidityUsd)), tile('24h volume', usd(r.vol24))));
+    frag.append(holdersCard(r.holders && { ...r.holders, address: r.address }));
 
     // The answer, in words, with one clock in the same unit as the chart below.
     const clocks = h('div', { class: 'grid g2' });
@@ -425,7 +458,7 @@
       h('p', { class: 'lead' }, 'Where the data comes from, when it is collected, and how every number and verdict on this site is calculated.' + (d ? ` Right now the archive holds ${plural(d.tracked_tokens, 'token')} in ${plural((d.metas || []).length, 'meta')}.` : '')),
       sec('1. Where the data comes from',
         ul('DexScreener (free public API): prices, trading volume, liquidity, token names and descriptions, and DexScreener’s own curated metas.',
-           'GeckoTerminal (free public API): hour-by-hour and day-by-day trading candles, and lists of new pools.',
+           'GeckoTerminal (free public API): hour-by-hour and day-by-day trading candles, lists of new and trending pools, and each token’s holder count, top-10 share and mint/freeze rights (shown when you check a token).',
            'Visitors: the contracts you check and your Yes/No votes on which meta a token belongs to.'),
         p('Only Solana memecoins are tracked. Stablecoins, wrapped or staked assets and tokenized stocks are left out, and so are tokens that never had at least $10,000 of liquidity — below that, volume is mostly noise.')),
       sec('2. When it is collected',
