@@ -216,7 +216,17 @@
         + (c && c.preliminary ? ' The comparison is preliminary: so far it leans on tokens that survived, so “typical” may look stronger than a real launch.' : '')));
   }
 
-  const STATUS = { rugged: ['rugged', 'st-post_peak'], dead: ['stopped trading', 'st-Dead'], trading: ['still trading', 'st-Early'], unknown: ['not tracked now', 'st-Dead'] };
+  // "Now" column: the latest 24h volume and how far it is from the token's best 24 hours.
+  // -99.6% must not round to -100% next to a token that still trades.
+  function nowText(st, v24, change, label) {
+    if (st === 'rugged' || st === 'unknown' || v24 == null) return label;
+    if (st === 'dead') return `${label} (<$1k/24h)`;
+    if (change == null) return `${usd(v24)}/24h`;
+    if (change >= -0.005) return st === 'dead' ? label : `${usd(v24)}/24h · peak now`;
+    const pctTxt = change <= -0.99 ? `${(change * 100).toFixed(change <= -0.999 ? 2 : 1)}%` : `${Math.round(change * 100)}%`;
+    return st === 'dead' ? label : `${usd(v24)}/24h · ${pctTxt.replace('-', '−')}`;
+  }
+  const STATUS = { rugged: ['rugged', 'st-post_peak'], dead: ['stopped trading', 'st-Dead'], trading: ['trading', 'st-Early'], unknown: ['not tracked now', 'st-Dead'] };
   function similarBlock(sim) {
     const unit = sim.hours >= 48 ? `first ${Math.round(sim.hours / 24)} days` : `first ${sim.hours} hours`;
     const n = sim.rows.length;
@@ -228,7 +238,7 @@
         ...sim.rows.map((x) => {
           let [label, cls] = STATUS[x.status] || STATUS.unknown;
           if (x.status === 'trading' && (x.change == null || x.change <= -0.5)) cls = '';  // trading, but far below its launch
-          const now = x.change != null && x.status !== 'rugged' ? `${x.change > 0 ? '+' : ''}${Math.round(x.change * 100)}% · ${label}` : label;
+          const now = nowText(x.status, x.now24, x.change, label);
           return h('a', { class: 'tr', href: `#/token/${x.address}` },
             h('strong', {}, x.symbol ? `$${x.symbol}` : x.address.slice(0, 6) + '…'),
             h('span', { class: `mono ${cls}` }, now),
@@ -587,7 +597,7 @@
       let [label, cls] = STATUS[st] || STATUS.unknown;
       const change = x.v24 != null && x.p24 ? x.v24 / x.p24 - 1 : null;
       if (st === 'trading' && (change == null || change <= -0.5)) cls = '';
-      const now = st === 'trading' || st === 'dead' ? (change != null ? `${change > 0 ? '+' : ''}${Math.round(change * 100)}% · ${label}` : label) : label;
+      const now = nowText(st, x.v24, change, label);
       return h('a', { class: 'tr', href: `#/token/${x.a}` },
         h('span', {}, h('strong', {}, x.s ? `$${x.s}` : x.a.slice(0, 6) + '…'), x.n ? h('span', { class: 'muted small', style: 'display:block' }, x.n) : null),
         whyCell(x),
