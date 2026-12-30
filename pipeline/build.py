@@ -10,6 +10,7 @@ Two kinds of meta:
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -107,8 +108,7 @@ def similar_starts(toks: list[dict], t: int) -> dict:
     rows = []
     for r in pool:
         h = r["hourly"][:HOURS]
-        roll = [sum(h[i:i + 24]) for i in range(max(1, len(h) - 23))]
-        peak24 = max(roll)
+        peak24 = best_day(r)
         peak_h = int(np.argmax(h))
         fresh = (r["vol24_at"] or 0) > t - FRESH_S
         now24 = r["vol24"] if fresh else None
@@ -122,6 +122,55 @@ def similar_starts(toks: list[dict], t: int) -> dict:
     return {"generated_at": t, "basis": "launch cohort" if pool is young else "all tracked tokens", "tokens": rows}
 
 
+MEMBERS_MAX = 100  # tokens listed per meta page
+
+
+def best_day(r: dict) -> float | None:
+    """The busiest 24 hours the archive knows of, at any age: the launch hours (rolling 24h),
+    the first 30 daily candles, and every nightly 24h-volume reading."""
+    cands = []
+    h = r["hourly"][:HOURS] if r["hourly"] else None
+    if h and max(h) > 0:
+        cands.append(max(sum(h[i:i + 24]) for i in range(max(1, len(h) - 23))))
+    if r["daily"]:
+        cands.append(max(r["daily"]))
+    cands += [r.get("vol24_peak") or 0, r.get("vol24_d7") or 0, r.get("vol24_d30") or 0]
+    best = max(cands) if cands else 0
+    return best or None
+
+
+def _words(text: str) -> set[str]:
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text or "").lower()
+    return {w for w in re.split(r"[^a-z0-9]+", text) if len(w) >= 2}
+
+
+def member_list(members: list[dict], keywords: dict, t: int) -> list[dict]:
+    """The meta page's token table: who is in the meta, why, and what happened to them."""
+    out = []
+    for r in members:
+        p24 = best_day(r)
+        fresh = (r["vol24_at"] or 0) > t - FRESH_S
+        now24 = r["vol24"] if fresh else None
+        if p24 and now24:
+            p24 = max(p24, now24)
+        status = "rugged" if r["rugged_at"] else ("unknown" if now24 is None else ("dead" if now24 < ALIVE_USD else "trading"))
+        src = r.get("meta_source") or ("votes" if r["pinned"] else "model")
+        matched = []
+        if src == "model" and keywords:
+            tw = _words(f"{r.get('name') or ''} {r.get('symbol') or ''} {r.get('description') or ''}")
+            matched = [w for w, _ in sorted(keywords.items(), key=lambda kv: -kv[1]) if w in tw][:3]
+        created = r["pair_created_at"] or r["first_seen"]
+        out.append({
+            "a": r["address"], "s": (r.get("symbol") or "")[:20], "n": (r.get("name") or "")[:60],
+            "how": src, "conf": r["meta_conf"], "words": matched,
+            "age_d": int((t - created) // 86400) if created else None,
+            "p24": round(p24) if p24 else None, "v24": None if now24 is None else round(now24), "st": status,
+        })
+    # Busiest first: the launch's best day, else today's volume.
+    out.sort(key=lambda x: -(x["p24"] or x["v24"] or 0))
+    return out[:MEMBERS_MAX]
+
+
 def run(db: D1) -> dict:
     t = now()
     record_meta_daily(db)
@@ -131,8 +180,8 @@ def run(db: D1) -> dict:
     extra = {k: {"source": v.get("source", "auto"), "description": v.get("description") or None} for k, v in state["metas"].items()}
 
     toks = db.select_all(
-        "SELECT t.address, t.symbol, t.name, t.meta_id, t.meta_conf, t.pinned, t.pair_created_at, t.first_seen, t.source, t.vol24, t.vol24_at, "
-        "t.vol24_d7, t.vol24_d30, t.liquidity_usd, t.rugged_at, s.hourly, s.daily FROM tokens t LEFT JOIN series s ON s.address = t.address "
+        "SELECT t.address, t.symbol, t.name, t.description, t.meta_source, t.meta_id, t.meta_conf, t.pinned, t.pair_created_at, t.first_seen, t.source, t.vol24, t.vol24_at, "
+        "t.vol24_d7, t.vol24_d30, t.liquidity_usd, t.rugged_at, t.vol24_peak, s.hourly, s.daily FROM tokens t LEFT JOIN series s ON s.address = t.address "
         "WHERE t.excluded = 0 AND (t.meta_id IS NOT NULL OR s.hourly IS NOT NULL) ORDER BY t.address")
     md = db.select_all("SELECT meta_id, day, vol FROM meta_daily ORDER BY meta_id, day")
     daily_rec: dict[str, dict[str, float]] = defaultdict(dict)
@@ -192,6 +241,7 @@ def run(db: D1) -> dict:
         gd.update(basis="launch cohort" if use_cohort_d else "all tracked tokens", preliminary=not use_cohort_d)
     corridors = {"hours": HOURS, "days": DAYS, "generated_at": t, "global": g, "metas": {}, "daily_global": gd, "daily_metas": {}}
 
+    kw = (read_json(WEB_DATA / "keywords.json", {}) or {}).get("metas", {})
     metas_out = []
     for mid, members in by_meta.items():
         first = min((m["pair_created_at"] or m["first_seen"]) for m in members)
@@ -253,6 +303,7 @@ def run(db: D1) -> dict:
             "wave": wave,
             "long_running": long_running,
             "tokens": len(members),
+            "members": member_list(members, kw.get(mid, {}), t),
             "first_token_at": first,
             "age_days": round(age_days, 1),
             "peak_day": peak_day,

@@ -72,12 +72,24 @@ async function check(request, url, env, ctx) {
     return new Response(cached.body, cached);
   }
 
-  let dex;
-  try {
-    dex = await getJson(`${DEX}/tokens/v1/${chain}/${address}`);
-  } catch (e) {
-    console.log('dexscreener failed', e.message);
-    return json({ error: `DexScreener did not answer (${e.status || 'network error'}). Try again in a minute.` }, 502);
+  // DexScreener sometimes rate-limits Cloudflare's shared servers (429). Try its second endpoint,
+  // then hand the request to the visitor's browser, which has its own limit.
+  let dex = body && Array.isArray(body.pairs) ? cleanPairs(body.pairs, address) : null;
+  if (!dex) {
+    try {
+      dex = await getJson(`${DEX}/tokens/v1/${chain}/${address}`);
+    } catch (e) {
+      console.log('dexscreener failed', e.message);
+      try {
+        const alt = await getJson(`${DEX}/latest/dex/tokens/${address}`);
+        dex = ((alt && alt.pairs) || []).filter((p) => p.chainId === chain);
+      } catch (e2) {
+        return json({
+          error: `DexScreener did not answer (${e.status || 'network error'}). Try again in a minute.`,
+          dexUrl: `${DEX}/tokens/v1/${chain}/${address}`, address,
+        }, 502);
+      }
+    }
   }
   const pair = pickPair(dex, chain);
   if (!pair) return json({ error: 'No trading pair found for this token on DexScreener yet.' }, 404);
@@ -261,6 +273,21 @@ async function loadData(env) {
   const data = Object.fromEntries(names.map((n, i) => [n, parts[i]]));
   dataMemo = { at: Date.now(), base, data };
   return data;
+}
+
+// Pairs the visitor's browser fetched from DexScreener: keep only well-formed pairs of this token.
+function cleanPairs(list, address) {
+  const num = (x) => (Number.isFinite(Number(x)) ? Number(x) : null);
+  return list.slice(0, 50).filter((p) => p && p.baseToken && p.baseToken.address === address && typeof p.pairAddress === 'string').map((p) => ({
+    chainId: String(p.chainId || ''), dexId: String(p.dexId || ''), url: typeof p.url === 'string' && p.url.startsWith('https://dexscreener.com/') ? p.url : null,
+    pairAddress: p.pairAddress.slice(0, 64),
+    baseToken: { address, name: String(p.baseToken.name || '').slice(0, 120), symbol: String(p.baseToken.symbol || '').slice(0, 40) },
+    quoteToken: p.quoteToken ? { symbol: String(p.quoteToken.symbol || '').slice(0, 20) } : undefined,
+    liquidity: { usd: num(p.liquidity && p.liquidity.usd) }, volume: { h24: num(p.volume && p.volume.h24), h1: num(p.volume && p.volume.h1) },
+    priceChange: p.priceChange && typeof p.priceChange === 'object' ? { h24: num(p.priceChange.h24), h1: num(p.priceChange.h1) } : undefined,
+    marketCap: num(p.marketCap), fdv: num(p.fdv), pairCreatedAt: num(p.pairCreatedAt),
+    info: p.info && typeof p.info === 'object' ? { imageUrl: typeof p.info.imageUrl === 'string' && p.info.imageUrl.startsWith('https://') ? p.info.imageUrl : undefined } : undefined,
+  }));
 }
 
 async function getJson(url, headers = {}, cacheTtl = 0) {

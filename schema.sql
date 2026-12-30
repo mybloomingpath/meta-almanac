@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS tokens (
   vol24_at       INTEGER,                   -- when vol24 was last refreshed by the pipeline
   excluded       INTEGER NOT NULL DEFAULT 0, -- 1 = not a memecoin (tokenized stock, stablecoin, wrapped asset)
   liq_peak       REAL,                      -- highest liquidity the pipeline has seen
-  rugged_at      INTEGER                    -- set when liquidity fell below 10% of liq_peak (liquidity pulled)
+  rugged_at      INTEGER,                   -- set when liquidity fell below 10% of liq_peak (liquidity pulled)
+  vol24_peak     REAL,                      -- highest 24h volume seen on any nightly check
+  dex_paid       INTEGER                    -- 1 = the developer paid for a DexScreener profile, 0 = no, NULL = unknown
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_meta ON tokens(meta_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_symbol ON tokens(symbol COLLATE NOCASE);
@@ -63,6 +65,16 @@ CREATE TABLE IF NOT EXISTS checks (
 CREATE INDEX IF NOT EXISTS idx_checks_ts ON checks(ts);
 CREATE INDEX IF NOT EXISTS idx_checks_ip ON checks(ip_hash, ts);
 CREATE INDEX IF NOT EXISTS idx_checks_addr ON checks(address, ts);
+
+-- Launches seen with under $10k liquidity, re-checked by the Worker for 24 hours
+-- so a token that takes off later is still archived.
+CREATE TABLE IF NOT EXISTS watch (
+  address     TEXT PRIMARY KEY,
+  description TEXT,
+  paid        INTEGER,
+  first_seen  INTEGER NOT NULL,
+  last_check  INTEGER NOT NULL
+);
 
 -- "Was the meta right?" feedback. One vote per visitor per token.
 CREATE TABLE IF NOT EXISTS votes (

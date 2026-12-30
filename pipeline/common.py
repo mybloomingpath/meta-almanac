@@ -111,6 +111,8 @@ class D1:
         "ALTER TABLE tokens ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE tokens ADD COLUMN liq_peak REAL",
         "ALTER TABLE tokens ADD COLUMN rugged_at INTEGER",
+        "ALTER TABLE tokens ADD COLUMN vol24_peak REAL",
+        "ALTER TABLE tokens ADD COLUMN dex_paid INTEGER",
     ]
 
     def migrate(self) -> None:

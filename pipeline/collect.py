@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from common import CHAINS, DEX, EVM_CHAINS, GT, D1, Http, env_int, log, now
+from common import CHAINS, DEX, EVM_CHAINS, GT, WEB_DATA, D1, Http, env_int, log, now, write_json
 from features import SERIES_HOURS
 
 MIN_LIQ = env_int("MIN_LIQUIDITY_USD", 10000)
@@ -18,6 +18,7 @@ DAILY_DAYS = 37
 def discover(db: D1, http: Http, pages: int = 2) -> int:
     """New and trending pools from GeckoTerminal with real liquidity."""
     rows, t = [], now()
+    trending: list[str] = []
     for chain in CHAINS:
         for kind in ("new_pools", "trending_pools"):
             for page in range(1, pages + 1):
@@ -37,11 +38,23 @@ def discover(db: D1, http: Http, pages: int = 2) -> int:
                         continue
                     if chain in EVM_CHAINS:
                         addr = addr.lower()
+                    if kind == "trending_pools" and addr not in trending:
+                        trending.append(addr)
                     created = a.get("pool_created_at")
                     created_ts = _iso_ts(created) if created else None
                     rows.append((addr, chain, a.get("address"), tok.get("name"), tok.get("symbol"), created_ts, t, "discovery", liq,
                                  float(a.get("market_cap_usd") or a.get("fdv_usd") or 0) or None,
                                  float((a.get("volume_usd") or {}).get("h24") or 0) or None))
+    # Coverage: how many of the current trending tokens (with real liquidity) the archive already had.
+    known = set()
+    for i in range(0, len(trending), 90):
+        part = trending[i:i + 90]
+        known |= {r["address"] for r in db.select_all(
+            f"SELECT address FROM tokens WHERE address IN ({','.join('?' * len(part))})", part)}
+    if trending:
+        cov = {"measured_at": t, "trending": len(trending), "already_in_archive": len(known & set(trending))}
+        write_json(WEB_DATA / "coverage.json", cov)
+        log.info("discover: coverage %s of %s trending tokens were already in the archive", cov["already_in_archive"], cov["trending"])
     db.insert_many(
         "tokens",
         ["address", "chain", "pair_address", "name", "symbol", "pair_created_at", "first_seen", "source", "liquidity_usd", "market_cap", "vol24"],
@@ -69,14 +82,14 @@ def refresh(db: D1, http: Http) -> int:
     best pair, name, links, liquidity, market cap, 24h volume; records d7/d30 volume."""
     t = now()
     toks = db.select_all(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at FROM tokens "
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at, vol24, vol24_peak FROM tokens "
         "WHERE excluded = 0 AND COALESCE(pair_created_at, first_seen) > ? ORDER BY address", [t - 35 * 86400])
     # Tokens in a meta, whatever their age: the meta's nightly volume (its "wave") is built from them.
     toks += db.select_all(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at FROM tokens "
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at, vol24, vol24_peak FROM tokens "
         "WHERE excluded = 0 AND meta_id IS NOT NULL ORDER BY address")
     toks += db.query(
-        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at FROM tokens "
+        "SELECT address, chain, pair_created_at, first_seen, vol24_d7, vol24_d30, meta_id, liquidity_usd, liq_peak, rugged_at, vol24, vol24_peak FROM tokens "
         "WHERE excluded = 0 AND vol24_d30 IS NULL AND COALESCE(pair_created_at, first_seen) BETWEEN ? AND ? LIMIT 3000",
         [t - 33 * 86400, t - 29 * 86400])
     # Young tokens and meta members every night; other 10-35 day olds every third night (keeps D1 writes low).
@@ -120,13 +133,14 @@ def refresh(db: D1, http: Http) -> int:
                 info = p.get("info") or {}
                 links = " ".join([w.get("url", "") for w in info.get("websites") or []] + [s.get("handle") or s.get("url", "") for s in info.get("socials") or []]).strip()
                 updates.append((r["address"], p.get("pairAddress"), (p.get("baseToken") or {}).get("name"), (p.get("baseToken") or {}).get("symbol"),
-                                links or None, created, liq, p.get("marketCap") or p.get("fdv"), vol24, d7, d30, t, t, peak, rugged))
+                                links or None, created, liq, p.get("marketCap") or p.get("fdv"), vol24, d7, d30, t, t, peak, rugged, max(r.get("vol24_peak") or 0, r.get("vol24") or 0, vol24 or 0) or None,
+                                1 if (info.get("imageUrl") or info.get("websites")) else 0))
     db.update_many("tokens", "address",
                    ["pair_address", "name", "symbol", "links", "pair_created_at", "liquidity_usd", "market_cap", "vol24", "vol24_d7", "vol24_d30", "enriched_at", "vol24_at",
-                    "liq_peak", "rugged_at"],
+                    "liq_peak", "rugged_at", "vol24_peak", "dex_paid"],
                    updates)
     db.update_many("tokens", "address", ["liquidity_usd", "rugged_at"], gone)
-    log.info("refresh: updated %s of %s tokens, %s with every pool gone (%s flagged as rugged so far)", len(updates), len(toks), len(gone), sum(1 for u in updates if u[-1]))
+    log.info("refresh: updated %s of %s tokens, %s with every pool gone (%s flagged as rugged so far)", len(updates), len(toks), len(gone), sum(1 for u in updates if u[-3]))
     return len(updates)
 
 

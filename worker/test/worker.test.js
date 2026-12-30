@@ -361,3 +361,74 @@ test('similar starts: nearest launch curves with what happened next', async () =
   assert.deepEqual(rugInfo({ liq_peak: 50000 }, 2000), { pulled: true, peakUsd: 50000, nowUsd: 2000, since: null });
   assert.ok(rugInfo({ rugged_at: 5 }, 90000).pulled);
 });
+
+test('DexScreener rate-limits the server: alternate endpoint, then the browser sends the pairs', async () => {
+  const e = env();
+  const ADDR = 'Frog1111111111111111111111111111111111pump';
+  const pair = { chainId: 'solana', pairAddress: 'PX', url: 'https://dexscreener.com/solana/px', baseToken: { address: ADDR, name: 'Frog', symbol: 'FROG' }, liquidity: { usd: 50000 }, volume: { h24: 9000 }, marketCap: 90000, pairCreatedAt: (NOW - 3600 * 5) * 1000 };
+  let dexDown = true, altDown = true;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (u.includes('/tokens/v1/')) return dexDown ? new Response('slow', { status: 429 }) : ok([pair]);
+    if (u.includes('/latest/dex/tokens/')) return altDown ? new Response('slow', { status: 429 }) : ok({ pairs: [pair] });
+    if (u.includes('geckoterminal')) return ok({ data: { attributes: { ohlcv_list: [] } } });
+    for (const n of Object.keys(siteData)) if (u.endsWith(`/data/${n}.json`)) return ok(siteData[n]);
+    return new Response('', { status: 404 });
+  };
+  const call = async (init, ip) => worker.fetch(new Request(`https://api/api/check${init ? '' : `?address=${ADDR}`}`, { method: init ? 'POST' : 'GET', headers: { 'cf-connecting-ip': ip, 'content-type': 'application/json' }, body: init ? JSON.stringify(init) : undefined }), e, ctx);
+  let r = await call(null, '7.7.7.1');
+  assert.equal(r.status, 502);
+  const b = await r.json();
+  assert.equal(b.dexUrl, `https://api.dexscreener.com/tokens/v1/solana/${ADDR}`);
+  r = await call({ address: ADDR, pairs: [pair, { baseToken: { address: 'someone-else' }, pairAddress: 'Z' }] }, '7.7.7.2');
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).symbol, 'FROG');
+  altDown = false;
+  r = await call(null, '7.7.7.3');
+  assert.equal(r.status, 200);
+});
+
+test('watch list catches a thin launch that takes off; hourly run reads trends', async () => {
+  const e = env();
+  const SLOW = 'S1ow11111111111111111111111111111111pump';
+  const ORG = 'Org1111111111111111111111111111111111pump';
+  let liq = 3000;
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url); urls.push(u);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    const pair = (a, l, info) => ({ chainId: 'solana', pairAddress: 'P' + a, baseToken: { address: a, name: a, symbol: a.slice(0, 3) }, liquidity: { usd: l }, volume: { h24: 5000 }, pairCreatedAt: (NOW - 3600) * 1000, info });
+    if (u.includes('token-profiles')) return ok([{ chainId: 'solana', tokenAddress: SLOW, description: 'slow burner' }]);
+    if (u.includes('token-boosts') || u.includes('community-takeovers')) return ok([]);
+    if (u.includes('/metas/trending/v1')) return ok([{ slug: 'frogs', volume: 9 }]);
+    if (u.includes('/metas/meta/v1/frogs')) return ok({ pairs: [pair(ORG, 80000)] });
+    if (u.includes('geckoterminal')) return new Response('slow', { status: 429 });
+    if (u.includes('/tokens/v1/solana/')) {
+      const out = [];
+      if (u.includes(SLOW)) out.push(pair(SLOW, liq, { imageUrl: 'https://x/i.png' }));
+      if (u.includes(ORG)) out.push(pair(ORG, 80000));
+      return ok(out);
+    }
+    return new Response('', { status: 404 });
+  };
+  const { discover } = await import('../src/discover.js');
+  let r = await discover(e, NOW, { hourly: false });
+  assert.equal(r.added, 0);
+  assert.equal(e.DB.raw.prepare('SELECT COUNT(*) n FROM watch').get().n, 1);
+  assert.ok(!urls.some((u) => u.includes('/metas/')), 'trends are read only once an hour');
+
+  liq = 25000; // an hour later the launch has real liquidity
+  r = await discover(e, NOW + 600, { hourly: true });
+  assert.equal(r.added, 2); // the watched token and the organic token from a trending meta
+  const slow = e.DB.raw.prepare('SELECT * FROM tokens WHERE address = ?').get(SLOW);
+  assert.equal(slow.description, 'slow burner');
+  assert.equal(slow.dex_paid, 1);
+  assert.equal(e.DB.raw.prepare('SELECT dex_paid FROM tokens WHERE address = ?').get(ORG).dex_paid, 0);
+  assert.equal(e.DB.raw.prepare('SELECT COUNT(*) n FROM watch').get().n, 0);
+
+  // A thin launch is forgotten after 24 hours.
+  e.DB.raw.prepare("INSERT INTO watch (address, first_seen, last_check) VALUES ('Old', ?, ?)").run(NOW - 90000, NOW - 90000);
+  await discover(e, NOW + 1200, { hourly: false });
+  assert.equal(e.DB.raw.prepare("SELECT COUNT(*) n FROM watch WHERE address = 'Old'").get().n, 0);
+});

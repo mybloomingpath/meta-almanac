@@ -98,3 +98,17 @@ details.more > summary:hover { color: var(--text, #f0f0ea); }
 .card.danger strong { color: var(--orange); }
 .table.sim .inner { min-width: 640px; }
 .table.sim .tr { grid-template-columns: 1fr 1.5fr 1fr .8fr 1.1fr; }
+.table.mem .inner { min-width: 760px; }
+.table.mem .tr { grid-template-columns: 1.3fr 2fr .6fr .9fr 1.4fr; }
+details.card.how { margin-top: 12px; }
+details.card.how > summary { color: var(--text); font-weight: 600; }
+.g3 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.card.step .n { width: 28px; height: 28px; border-radius: 50%; background: var(--lime); color: #111; font: 700 14px/28px var(--display); text-align: center; margin-bottom: 10px; }
+.vrow { display: flex; align-items: baseline; gap: 12px; margin-top: 10px; font-size: 14px; }
+.vrow .badge { flex: none; }
+.card.about { margin-top: 12px; }
+.card.about h2 { margin: 0 0 6px; }
+.card.about ul { margin: 6px 0 0; padding-left: 20px; }
+.card.about li { margin: 6px 0; color: #cfd0c8; }
+.card.about p { color: var(--soft, #b5b6ae); margin: 10px 0 0; }
+.foot a { color: inherit; text-decoration: underline; }

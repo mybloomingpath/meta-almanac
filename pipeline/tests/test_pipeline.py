@@ -126,7 +126,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("TRAIN_MIN_TOKENS", "30")
     import common, classify, build, train, run_all, collect, dxmetas
     monkeypatch.setattr(dxmetas.time, "sleep", lambda s: None)
-    for mod in (common, classify, build, train, run_all, dxmetas):
+    for mod in (common, classify, build, train, run_all, dxmetas, collect):
         if hasattr(mod, "WEB_DATA"):
             monkeypatch.setattr(mod, "WEB_DATA", tmp_path / "web")
         if hasattr(mod, "STATE_DIR"):
@@ -169,6 +169,11 @@ def test_full_pipeline_learns_metas_and_model(env):
     assert cor["daily_global"] and len(cor["daily_global"]["p50"]) == 30 and cor["daily_global"]["n"] >= 8
     assert metas["token_peak_window_days"] is not None
     assert metas["unsorted_tokens"] >= 0 and "rugged_share" in metas
+    mem = metas["metas"][0]["members"]
+    assert len(mem) == metas["metas"][0]["tokens"] or len(mem) == 100
+    assert {"a", "s", "n", "how", "conf", "words", "age_d", "p24", "v24", "st"} <= set(mem[0])
+    assert all((x["p24"] or 0) >= (y["p24"] or 0) for x, y in zip(mem, mem[1:]) if x["p24"] and y["p24"])
+    assert any(m["words"] for mm in metas["metas"] for m in mm["members"] if m["how"] == "model")
     starts = json.loads((tmp / "web" / "starts.json").read_text())
     assert len(starts["tokens"]) == 78 and len(starts["tokens"][0]["h"]) == 72
     assert {"a", "s", "m", "c", "h", "p24", "ph", "v24", "st"} <= set(starts["tokens"][0])
@@ -384,3 +389,32 @@ def test_rug_flag_when_liquidity_is_pulled():
     peak, rug = collect.rug_check({"liq_peak": 40000, "liquidity_usd": 30000, "rugged_at": None}, 2500, 200)
     assert (peak, rug) == (40000, 200)
     assert collect.rug_check({"liq_peak": 40000, "liquidity_usd": 900, "rugged_at": 200}, 50000, 300)[1] == 200  # stays flagged
+
+
+def test_best_day_counts_a_late_peak():
+    import build
+    launch = [100.0] * 72  # 2,400/day in the first 3 days
+    r = {"hourly": launch, "daily": None, "vol24_peak": 900000, "vol24_d7": None, "vol24_d30": None}
+    assert build.best_day(r) == 900000                      # the day-7 pump seen at night wins
+    r = {"hourly": launch, "daily": [3000, 50000, 2000], "vol24_peak": None, "vol24_d7": None, "vol24_d30": None}
+    assert build.best_day(r) == 50000                       # or the daily candles
+    assert build.best_day({"hourly": None, "daily": None, "vol24_peak": None, "vol24_d7": None, "vol24_d30": None}) is None
+
+
+def test_discover_measures_trending_coverage(env):
+    collect = env["mods"][0]
+    db, tmp = env["db"], env["tmp"]
+    db.migrate() if hasattr(db, "migrate") else None
+    db.query("INSERT INTO tokens (address, chain, first_seen, source) VALUES ('KNOWN1', 'solana', 1, 'discovery')")
+
+    class TrendHttp:
+        def get(self, url, **kw):
+            if "trending_pools" not in url or "page=1" not in url:
+                return None
+            pool = lambda a, liq: {"attributes": {"reserve_in_usd": liq, "address": "P" + a}, "relationships": {"base_token": {"data": {"id": "solana_" + a}}}}
+            return {"data": [pool("KNOWN1", 50000), pool("NEW1", 20000), pool("THIN1", 500)],
+                    "included": [{"id": "solana_KNOWN1", "type": "token", "attributes": {"address": "KNOWN1"}},
+                                 {"id": "solana_NEW1", "type": "token", "attributes": {"address": "NEW1"}}]}
+    collect.discover(db, TrendHttp())
+    cov = json.loads((tmp / "web" / "coverage.json").read_text())
+    assert (cov["trending"], cov["already_in_archive"]) == (2, 1)   # the thin pool is not counted

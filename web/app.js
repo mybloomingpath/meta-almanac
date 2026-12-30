@@ -27,6 +27,8 @@
   const show = (...nodes) => app.replaceChildren(...nodes.flat().filter((x) => x != null && x !== false));
   // Words in a number tile (e.g. "collecting…") get a smaller font so they never break mid-word.
   const tile = (k, v) => h('div', { class: 'card tile' }, h('div', { class: 'k' }, k), h('div', { class: /[a-z]{6,}/i.test(v) ? 'v txt' : 'v' }, v));
+  // "1 meta", "26 metas"
+  const plural = (n, word) => `${(n || 0).toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
   const badge = (txt, key) => h('span', { class: `badge st-${key || txt}` }, txt);
 
   // ---------- formatting ----------
@@ -61,7 +63,7 @@
     if (!API) throw new Error('The API address is not set in config.js yet.');
     const r = await fetch(API + path, opts);
     const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.error || `Request failed (${r.status})`);
+    if (!r.ok) throw Object.assign(new Error(body.error || `Request failed (${r.status})`), { body });
     return body;
   }
 
@@ -146,15 +148,25 @@
     const out = h('div');
     const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); const v = input.value.trim(); if (v) location.hash = `#/token/${encodeURIComponent(v)}`; } }, input, btn);
     show(
-      h('h1', {}, 'Where is this token in its cycle?'),
-      h('p', { class: 'lead' }, 'Paste a contract. We find its meta and lay its volume over the history of similar tokens.'),
+      h('h1', {}, 'Is it too late for this memecoin?'),
+      h('p', { class: 'lead' }, 'Paste a Solana memecoin’s contract address. Meta Almanac compares it with similar tokens that launched before it and tells you, in plain words, whether it is early, at its peak, or past it.'),
       h('label', { class: 'lbl', for: 'ca' }, 'Solana token contract'),
       form, out);
-    if (!address) { out.append(trendingBlock()); input.focus(); return; }
+    if (!address) { out.append(exampleLink(), explainer(), trendingBlock()); input.focus(); return; }
     btn.disabled = true;
     btn.textContent = 'Checking…';
     out.append(h('div', { class: 'skeleton' }, 'Fetching pairs and volume history…'));
-    api(`/api/check?address=${encodeURIComponent(address)}`)
+    // If DexScreener limited our server, this browser asks DexScreener itself and sends the pairs along.
+    let browserPairs;
+    const first = api(`/api/check?address=${encodeURIComponent(address)}`).catch(async (e) => {
+      const dexUrl = e.body && e.body.dexUrl;
+      if (!dexUrl || !dexUrl.startsWith('https://api.dexscreener.com/')) throw e;
+      const d = await fetch(dexUrl, { headers: { accept: 'application/json' } }).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+      if (!Array.isArray(d)) throw e;
+      browserPairs = d;
+      return api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: e.body.address, pairs: d }) });
+    });
+    first
       .then(async (r) => {
         out.replaceChildren(renderResult(r));
         if (!r.candlesUrl) return;
@@ -169,7 +181,7 @@
         try {
           const [candles, dailyCandles] = await Promise.all([grab(r.candlesUrl), grab(r.dailyUrl).catch(() => null)]);
           if (!candles) return;
-          const r2 = await api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: r.address, candles, dailyCandles }) });
+          const r2 = await api('/api/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address: r.address, candles, dailyCandles, pairs: browserPairs }) });
           out.replaceChildren(renderResult(r2));
         } catch (e) { /* keep the first result and its note */ }
       })
@@ -225,7 +237,7 @@
             h('span', { class: 'muted' }, x.meta || '—'));
         }))),
       h('p', { style: 'margin:12px 0 0' }, h('strong', {}, `${sim.collapsed} of ${n}`), ` lost 90% or more of their volume or had their liquidity pulled.`),
-      h('p', { class: 'muted small', style: 'margin:4px 0 0' }, '“Now” compares the latest 24h volume with the best 24 hours of the launch. Past tokens, not a forecast.'));
+      h('p', { class: 'muted small', style: 'margin:4px 0 0' }, '“Now” compares the latest 24h volume with the busiest 24 hours the archive has seen for that token. Past tokens, not a forecast.'));
   }
 
   function renderResult(r) {
@@ -351,6 +363,97 @@
     return box;
   }
 
+  // ---------- first visit: what this site is and how to read it ----------
+  function exampleLink() {
+    const p = h('p', { class: 'muted small', style: 'margin:10px 0 0' }, 'Where to find the address: on DexScreener, pump.fun, Phantom or in the token’s Telegram/X — the long code like 7GCi…pump.');
+    data('metas').then((d) => {
+      const pool = ((d && d.metas) || []).flatMap((m) => (m.members || []).filter((x) => x.st === 'trading' && x.age_d != null && x.age_d < 30));
+      const ex = pool.sort((a, b) => (b.v24 || 0) - (a.v24 || 0))[0];
+      if (ex) p.append(' ', h('a', { href: `#/token/${ex.a}` }, `Try an example: $${ex.s || 'token'} →`));
+    }).catch(() => {});
+    return p;
+  }
+  function explainer() {
+    const step = (n, title, text) => h('div', { class: 'card step' }, h('div', { class: 'n' }, n), h('strong', {}, title), h('p', { class: 'muted', style: 'margin:6px 0 0' }, text));
+    const verdict = (key, label, text) => h('div', { class: 'vrow' }, badge(label, key), h('span', {}, text));
+    const word = (w, text) => h('div', { class: 'vrow' }, h('strong', { style: 'min-width:92px' }, w), h('span', { class: 'muted' }, text));
+    return h('div', { style: 'margin-top:40px' },
+      h('h2', {}, 'How it works'),
+      h('div', { class: 'grid g3' },
+        step('1', 'Paste a contract', 'Copy the token’s address and paste it above. No wallet, no sign-up.'),
+        step('2', 'We compare', 'Its trading volume, hour by hour and day by day, is laid over hundreds of tokens that started the same way, and over the theme (“meta”) it belongs to.'),
+        step('3', 'You get a plain answer', 'Early, at its peak or past it, a chart, and what happened to 5 tokens whose launch looked just like this one.'),
+        step('4', 'You make it smarter', 'Every contract you check joins the archive. Every Yes/No on “Is this the right meta?” fixes the grouping for everyone. The site retrains on it every night.')),
+      h('div', { class: 'grid g2', style: 'margin-top:12px' },
+        h('div', { class: 'card' }, h('strong', {}, 'What the answer means'),
+          verdict('early', 'Before typical peak', 'Similar tokens were usually busiest later than this.'),
+          verdict('peak', 'In typical peak window', 'This is the age when similar tokens were busiest.'),
+          verdict('post_peak', 'After typical peak', 'Similar tokens were already fading at this age.'),
+          verdict('too_early', 'Too early to tell', 'Too little trading yet, or too few similar tokens.')),
+        h('div', { class: 'card' }, h('strong', {}, 'Words used here'),
+          word('Meta', 'A theme many memecoins share at once: cats, AI, Christmas…'),
+          word('Volume', 'How much money traded the token. Hype shows up here first.'),
+          word('Liquidity', 'Money in the pool that lets you sell. If it is pulled, you can’t.'),
+          word('Rug', 'The creator removed the liquidity. The token is effectively dead.'),
+          word('Peak', 'The busiest hours or days of a token or a meta.'))),
+      h('div', { class: 'grid g2', style: 'margin-top:12px' },
+        h('div', { class: 'card' }, h('strong', {}, 'A young archive that grows every night'),
+          h('p', { class: 'muted', style: 'margin:6px 0 0' }, 'Started in December 2026. Every night it adds new launches and records how older ones are doing, so comparisons get sharper week by week. Numbers marked “collecting” fill in as history builds up.')),
+        h('div', { class: 'card' }, h('strong', {}, 'Free. No sign-up, no wallet.'),
+          h('p', { class: 'muted', style: 'margin:6px 0 0' }, 'Nothing to connect, nothing to install. Rankings and verdicts come only from trading data and visitor votes — they can’t be bought. ', h('a', { href: '#/about' }, 'How the data is collected →')))),
+      h('p', { class: 'muted small', style: 'margin:12px 0 0' }, 'Meta Almanac shows history, not the future. It never says buy or sell — most memecoins lose nearly all their value, and this site helps you see that before you decide.'));
+  }
+
+  // ---------- methodology ----------
+  async function viewAbout() {
+    const [d, cov] = await Promise.all([data('metas').catch(() => null), data('coverage').catch(() => null)]);
+    const sec = (title, ...body) => h('section', { class: 'card about' }, h('h2', {}, title), ...body);
+    const ul = (...items) => h('ul', {}, ...items.map((t) => h('li', {}, t)));
+    const p = (t) => h('p', {}, t);
+    show(
+      h('h1', {}, 'How Meta Almanac works'),
+      h('p', { class: 'lead' }, 'Where the data comes from, when it is collected, and how every number and verdict on this site is calculated.' + (d ? ` Right now the archive holds ${plural(d.tracked_tokens, 'token')} in ${plural((d.metas || []).length, 'meta')}.` : '')),
+      sec('1. Where the data comes from',
+        ul('DexScreener (free public API): prices, trading volume, liquidity, token names and descriptions, and DexScreener’s own curated metas.',
+           'GeckoTerminal (free public API): hour-by-hour and day-by-day trading candles, and lists of new pools.',
+           'Visitors: the contracts you check and your Yes/No votes on which meta a token belongs to.'),
+        p('Only Solana memecoins are tracked. Stablecoins, wrapped or staked assets and tokenized stocks are left out, and so are tokens that never had at least $10,000 of liquidity — below that, volume is mostly noise.')),
+      sec('2. When it is collected',
+        ul('Every 10 minutes: new Solana launches from DexScreener (new token profiles, boosts, community takeovers) and GeckoTerminal’s newest pools are added to the archive.',
+           'Launches with under $10,000 of liquidity are not dropped: they stay on a watch list and are re-checked again and again for 24 hours, so a token that takes off hours after launch is still caught.',
+           'Every hour: the tokens in DexScreener’s trending metas and GeckoTerminal’s trending pools are added too — this catches tokens whose developers never paid DexScreener for a profile.',
+           'Every night: more new and trending pools are scanned; volume and liquidity are re-read for tokens up to 35 days old and for every token in a meta; each meta’s total daily volume is recorded.',
+           'Once per token: when a token is 5 days old the site saves its first 3 days hour by hour; at 37 days it saves its first 30 days day by day.',
+           'When you check a contract: live numbers are fetched right then, and the token is added to the archive.'),
+        p('The nightly run is scheduled for about 02:00 UTC but the free scheduler sometimes starts it a few hours late. The footer shows when the data was last updated.'),
+        cov && cov.trending ? p(`Coverage check: at the last nightly run, ${cov.already_in_archive} of the ${cov.trending} tokens trending on GeckoTerminal (with $10,000+ liquidity) were already in the archive before that run added the rest.`) : null),
+      sec('3. How tokens are grouped into metas',
+        ul('Each token’s name, ticker and description are turned into a “meaning fingerprint” by a small open language model (MiniLM).',
+           'A token joins a meta when its fingerprint is close enough to the meta’s average fingerprint; the match % is shown next to it.',
+           'A new meta forms only when 5 or more unmatched tokens with at least 3 different names share a theme and hold $50,000+ of liquidity together. A single launch copied many times is not a meta.',
+           'Metas that turn out to be the same theme are merged; a meta is named after the words its tokens share most.',
+           'DexScreener’s curated metas are imported as they are. Visitor votes override the automatic match once 3 or more people agree.')),
+      sec('4. How the verdict is calculated',
+        ul('“Typical” (the grey band on charts): for each hour of the first 3 days, and each day of the first 30, the middle half of trading volume among similar tokens the archive found at launch. Until 30 such tokens exist it uses all tracked tokens and says “preliminary”.',
+           'Under 3 days old: a model estimates the chance that the busiest hours are already behind the token. It is retrained every night on what actually happened to archived tokens in the 48 hours that followed — not on votes, so it cannot be gamed — and goes live only if it scores at least as well as the previous one on the most recent tokens (the AUC in the footer; 1.0 is perfect, 0.5 is a coin flip).',
+           '3 to 30 days old: the token’s age is compared with the days on which similar tokens were busiest.',
+           'Older: the token is past its launch phase; the chart shows the last 30 days.',
+           '“Tokens that started like this one”: the 5 archived tokens whose hour-by-hour volume curve was closest over the same number of hours (tokens in the same meta get a small bonus), with what happened to them afterwards.')),
+      sec('5. Meta stages, survival and rugs',
+        ul('New metas (up to 30 days): Early, Peak, Cooling or Dead, from the meta’s total daily volume compared with its best day.',
+           'Long-running metas: a wave compares the last 7 nights of volume with the 30 before — Revival (30%+ higher), Steady, or Fading (30%+ lower). It needs 8 nightly readings first.',
+           '“Still trading”: at least $1,000 of volume in a day. Survival shares count only tokens the archive found within 2 days of their launch, so famous survivors added later don’t make it look like nothing dies, and appear once 20 such tokens are old enough.',
+           '“Rugged”: liquidity fell below 10% of the highest the site has seen, or every pool disappeared. Rugged tokens stay listed but are left out of the typical band and of model training.')),
+      sec('6. Privacy',
+        ul('No accounts, no wallet connection, no ad trackers.',
+           'Your IP address is never stored. A one-way salted fingerprint of it is kept only to limit request floods and to count one vote per person.')),
+      sec('7. Limits worth knowing',
+        ul('It is history, not a forecast. A token can always behave unlike any before it.',
+           'The free candle source keeps about 6 months, so launches older than that cannot be compared.',
+           'Only tokens with $10,000+ liquidity are archived, so the smallest launches are not represented.',
+           'Most numbers update once a night; live checks are live.')));
+  }
+
   function trendingBlock() {
     const wrap = h('div', { style: 'margin-top:40px' }, h('h2', {}, 'Most checked right now'), h('div', { class: 'skeleton' }, 'Loading…'));
     Promise.all([api('/api/trending'), data('metas')]).then(([t, metas]) => {
@@ -384,7 +487,7 @@
     const a7 = d && d.alive7 != null ? pct(d.alive7) : 'collecting…';
     show(
       h('h1', {}, 'How memecoin metas live and die'),
-      h('p', { class: 'lead' }, 'An automatic archive of narratives: days to peak, how many tokens survive, and when it is already late.'),
+      h('p', { class: 'lead' }, 'A meta is a theme many memecoins share at the same time — cats, AI, Christmas. This page tracks each one: when it peaked, how many of its tokens survived, and whether it is still alive.'),
       h('div', { class: 'grid g4', style: 'margin-top:28px' },
         tile('Median days to peak (new metas)', peaks.length ? String(peaks[Math.floor(peaks.length / 2)]) : '—'),
         tile('Tokens still trading at day 7', a7),
@@ -403,7 +506,7 @@
         ? h('div', { class: 'table' }, h('div', { class: 'inner' },
             h('div', { class: 'tr head' }, ...['Meta', 'Stage', 'Tokens', 'Alive day 7', 'Peak', 'Lifespan', 'Grouping'].map((x) => h('span', {}, x))),
             metas.filter(keep).map((m) => h('a', { class: 'tr', href: `#/meta/${m.id}` },
-              h('strong', {}, m.name), h('span', {}, metaBadge(m)),
+              h('span', {}, h('strong', {}, m.name), topTickers(m)), h('span', {}, metaBadge(m)),
               h('span', { class: 'mono' }, m.tokens.toLocaleString('en-US')), h('span', { class: 'mono' }, pct(m.alive7)),
               h('span', { class: 'mono' }, peakCell(m)),
               h('span', { class: 'mono' }, lifeCell(m)),
@@ -452,7 +555,65 @@
         lineChart({ len: 72, usd: true, label: 'Hourly volume corridor for tokens in this meta', band: { lo: c.p25, hi: c.p75 }, lines: [{ values: c.p50, color: '#8fa0b8', dash: '6 5', width: 2 }] }),
         h('div', { class: 'scale' }, h('span', {}, '0 h'), h('span', { class: 'mid' }, m.token_peak_window ? `typical token peak: ${m.token_peak_window[0]}–${m.token_peak_window[1]} h` : ''), h('span', {}, '72 h')),
         h('p', { class: 'muted small', style: 'margin:8px 0 0' }, `Based on ${c.n} tokens. Band = middle 50%, line = median, log scale.${c.preliminary ? ' Preliminary: few tokens so far.' : ''}`)) : null,
+      membersBlock(m),
+      howChosen(),
       h('a', { class: 'btn ghost', href: `#/compare?a=${id}`, style: 'display:inline-flex;align-items:center;text-decoration:none;margin-top:20px' }, 'Compare with another meta →'));
+  }
+
+  // A glance in the Metas list: the busiest tokens of a meta, e.g. "$SANTA, $ELF, $GRINCH +39".
+  function topTickers(m) {
+    const list = (m.members || []).filter((x) => x.s);
+    if (!list.length) return null;
+    const top = list.slice(0, 3).map((x) => `$${x.s}`).join(', ');
+    const more = (m.tokens || list.length) - Math.min(3, list.length);
+    return h('span', { class: 'muted small', style: 'display:block;margin-top:2px;font-weight:400' }, top + (more > 0 ? ` +${more}` : ''));
+  }
+
+  // Who is in the meta and why.
+  function whyCell(x) {
+    if (x.how === 'dexscreener') return h('span', { class: 'muted' }, 'curated by DexScreener');
+    if (x.how === 'votes') return h('span', {}, 'confirmed by visitors');
+    const words = (x.words || []).length ? `words: ${x.words.join(', ')}` : 'similar meaning';
+    return h('span', {}, words, x.conf != null ? h('span', { class: 'muted' }, ` · ${pct(x.conf)} match`) : null);
+  }
+  function membersBlock(m) {
+    const list = m.members || [];
+    if (!list.length) return null;
+    const LIMIT = 20;
+    const body = h('div', { class: 'inner' });
+    const head = h('div', { class: 'tr head' }, ...['Token', 'Why it’s here', 'Age', 'Best 24h', 'Now'].map((x) => h('span', {}, x)));
+    const row = (x) => {
+      const st = x.st;
+      let [label, cls] = STATUS[st] || STATUS.unknown;
+      const change = x.v24 != null && x.p24 ? x.v24 / x.p24 - 1 : null;
+      if (st === 'trading' && (change == null || change <= -0.5)) cls = '';
+      const now = st === 'trading' || st === 'dead' ? (change != null ? `${change > 0 ? '+' : ''}${Math.round(change * 100)}% · ${label}` : label) : label;
+      return h('a', { class: 'tr', href: `#/token/${x.a}` },
+        h('span', {}, h('strong', {}, x.s ? `$${x.s}` : x.a.slice(0, 6) + '…'), x.n ? h('span', { class: 'muted small', style: 'display:block' }, x.n) : null),
+        whyCell(x),
+        h('span', { class: 'mono' }, x.age_d == null ? '—' : `${x.age_d} d`),
+        h('span', { class: 'mono' }, x.p24 ? usd(x.p24) : '—'),
+        h('span', { class: `mono ${cls}` }, now));
+    };
+    const fill = (n) => body.replaceChildren(head, ...list.slice(0, n).map(row));
+    fill(LIMIT);
+    const more = list.length > LIMIT ? h('button', { class: 'btn ghost', type: 'button', style: 'margin-top:12px', onclick: (e) => { fill(list.length); e.target.remove(); } }, `Show all ${list.length}`) : null;
+    return h('div', { class: 'card', style: 'margin-top:12px' },
+      h('h2', { style: 'margin:0' }, 'Tokens in this meta'),
+      h('p', { class: 'muted small', style: 'margin:6px 0 12px' }, `${m.tokens.toLocaleString('en-US')} tokens${m.tokens > list.length ? `, the ${list.length} busiest listed` : ''}. “Best 24h” is the busiest 24 hours the archive has seen for the token, at any age; “Now” is the latest 24 hours compared with it.`),
+      h('div', { class: 'table mem' }, body), more);
+  }
+  function howChosen() {
+    const steps = [
+      'Every night the site reads each token’s name, ticker and description.',
+      'It turns that text into a “meaning fingerprint” and compares it with each meta’s fingerprint.',
+      'A token joins a meta only if it is clearly similar — the match % in the table.',
+      'A new meta forms only when 5 or more tokens with at least 3 different names share a theme and hold $50k+ liquidity together, so one launch copied many times does not count.',
+      'DexScreener’s curated metas and visitor votes override the automatic match. Vote on any token’s check page.',
+      'Tokens whose liquidity was pulled stay listed, marked “rugged”, but do not shape the meta’s charts.',
+    ];
+    return h('details', { class: 'card more how' }, h('summary', {}, 'How tokens are chosen'),
+      h('ol', { style: 'margin:10px 0 0;padding-left:20px' }, ...steps.map((t) => h('li', { style: 'margin:4px 0' }, t))));
   }
 
   async function viewCompare(q) {
@@ -509,7 +670,7 @@
   }
 
   // ---------- router ----------
-  const TABS = [['#/', 'Check a contract', 'check'], ['#/metas', 'Metas', 'metas'], ['#/compare', 'Compare', 'compare'], ['#/ticker', 'Ticker check', 'ticker']];
+  const TABS = [['#/', 'Check a contract', 'check'], ['#/metas', 'Metas', 'metas'], ['#/compare', 'Compare', 'compare'], ['#/ticker', 'Ticker check', 'ticker'], ['#/about', 'How it works', 'about']];
   function route() {
     const raw = location.hash.replace(/^#/, '') || '/';
     const [path, qs] = raw.split('?');
@@ -524,13 +685,15 @@
     if (parts[0] === 'meta') return viewMeta(decodeURIComponent(parts[1] || ''));
     if (parts[0] === 'compare') return viewCompare(q);
     if (parts[0] === 'ticker') return viewTicker(q.get('q') || '');
+    if (parts[0] === 'about') return viewAbout();
     return viewCheck('');
   }
 
   document.getElementById('tabs').replaceChildren(...TABS.map(([href, label, sKey]) => h('a', { class: 'pill', href, 'data-s': sKey }, label)));
-  Promise.all([data('status'), data('model')]).then(([st, model]) => {
+  Promise.all([data('status'), data('model'), data('metas')]).then(([st, model, m]) => {
     const f = document.getElementById('foot-status');
-    f.textContent = `Data updated ${ago(st && st.updated_at)}` + (model && model.auc ? ` · stage model AUC ${model.auc.toFixed(2)} on ${model.test_samples.toLocaleString('en-US')} recent samples` : ' · stage model: simple rule until enough history');
+    const size = m ? `Archive since Dec 2026 · ${plural(m.tracked_tokens, 'token')} · ${plural((m.metas || []).length, 'meta')} · ` : '';
+    f.replaceChildren(size + `updated ${ago(st && st.updated_at)}` + (model && model.auc ? ` · stage model AUC ${model.auc.toFixed(2)}` : ''), ' · ', h('a', { href: '#/about' }, 'How it works'));
   });
   window.addEventListener('hashchange', route);
   route();
